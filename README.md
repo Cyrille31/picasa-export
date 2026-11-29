@@ -1,4 +1,4 @@
-# PicasaExport v1.2.1 — CGExcel
+# PicasaExport v1.3.0 — CGExcel
 
 Extrait d'une photothèque **Picasa** (retouches invisibles hors de Picasa) une arborescence ordinaire :
 mêmes dossiers, photos retouchées, originaux en sous-dossier, dates conservées, catalogue des personnes et des favoris.
@@ -64,7 +64,7 @@ Quand on modifie une photo dans Picasa, seul le `.picasa.ini` du dossier change,
 
 **Source devenue illisible :** si 50 photos de suite ne peuvent pas être lues (disque débranché, OneDrive arrêté ou déconnecté…), le programme s'arrête proprement au lieu d'accumuler des milliers d'erreurs ; l'état et le catalogue sont enregistrés, et la relance refait les photos en erreur. Un dossier dont le `.picasa.ini` est illisible n'est pas traité (il serait exporté sans ses retouches) et sera traité à la relance. En fin de traitement, les erreurs les plus fréquentes sont résumées. Même une erreur imprévue du programme n'empêche plus l'enregistrement de ce qui a été fait.
 
-**OneDrive :** si les photos sont dans OneDrive, celles qui ne sont « disponibles qu'en ligne » sont téléchargées au moment de leur lecture : OneDrive doit fonctionner pendant tout l'export et le disque doit avoir assez de place. Le plus sûr : clic droit sur le dossier des photos → « Toujours conserver sur cet appareil » avant de lancer, et une destination hors de OneDrive (sinon tout l'export est envoyé sur Internet).
+**OneDrive :** si les photos sont dans OneDrive, celles qui ne sont « disponibles qu'en ligne » sont téléchargées au moment de leur lecture, et restent ensuite sur le disque : sur une grande photothèque, le disque se remplit. Le programme le gère automatiquement : **chaque photo traitée redevient « en ligne seulement »** (comme « Libérer de l'espace » dans l'Explorateur), dans la source comme dans la destination si elle est dans OneDrive ; seules quelques photos occupent donc le disque à un instant donné. Les fichiers marqués « Toujours conserver sur cet appareil » ne sont pas touchés. Ce n'est qu'un changement d'attribut (aucune lecture, coût négligeable) ; OneDrive libère l'espace en arrière-plan, et la fin du traitement indique le volume concerné. Option `--sans-liberation-onedrive` pour l'éviter. OneDrive doit fonctionner pendant tout l'export. Une destination hors de OneDrive (disque externe) reste préférable : dans OneDrive, chaque fichier écrit occupe le disque jusqu'à son envoi sur Internet. À éviter avec une destination dans OneDrive : `--controle-complet`, qui relit (donc retélécharge) toutes les photos exportées.
 
 **Interruption :** `Ctrl+C` dans la fenêtre arrête proprement le programme. L'état et le catalogue sont enregistrés, et la relance reprend où il s'était arrêté. L'état est aussi sauvegardé toutes les 10 minutes, en cas de coupure brutale.
 
@@ -125,6 +125,6 @@ Si **exiftool** est installé (dans le PATH), les noms des personnes et les favo
 
 ## Options
 
-`--sans-originaux`, `--sous-dossier-originaux NOM`, `--rejouer` (rejoue aussi les yeux rouges/retouches déjà cuits : déconseillé), `--qualite 95`, `--ecraser`, `--echantillon N`, `--simulation`, `--contacts CHEMIN`, `--sans-exiftool`, `--sans-verification`, `--sans-reconstruction`, `--dossiers "A;B"` (seulement ces sous-dossiers de la source), `--controle-complet` (vérifie la somme de contrôle de chaque photo déjà exportée), `--console` (questions dans la fenêtre plutôt que fenêtres de choix), `--apropos`.
+`--sans-originaux`, `--sous-dossier-originaux NOM`, `--rejouer` (rejoue aussi les yeux rouges/retouches déjà cuits : déconseillé), `--qualite 95`, `--ecraser`, `--echantillon N`, `--simulation`, `--contacts CHEMIN`, `--sans-exiftool`, `--sans-verification`, `--sans-reconstruction`, `--dossiers "A;B"` (seulement ces sous-dossiers de la source), `--controle-complet` (vérifie la somme de contrôle de chaque photo déjà exportée), `--console` (questions dans la fenêtre plutôt que fenêtres de choix), `--sans-liberation-onedrive` (laisser sur le disque les photos OneDrive traitées), `--apropos`.
 
 Sans `--ecraser`, seul ce qui a changé est refait (voir « Relance incrémentale »).

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-PicasaExport v1.2.1
+PicasaExport v1.3.0
 ===================
 Marque       : CGExcel
 Auteur       : Cyrille Gindre
@@ -43,7 +43,7 @@ import traceback
 from collections import defaultdict
 from datetime import datetime, timedelta
 
-VERSION = "1.2.1"
+VERSION = "1.3.0"
 
 PHRASE_BAL = ("En échange, une seule chose vous est demandée, sur l'honneur : faire une bonne "
               "action chaque jour. Aider un voisin, sourire à un inconnu, ramasser un papier… "
@@ -897,6 +897,67 @@ VERSION_ETAT = 2
 CLES_CATALOGUE = {"faces", "star", "caption", "keywords", "albums"}
 
 
+# --- OneDrive : libérer l'espace des photos une fois traitées -------------------------------------
+# Lire une photo « disponible en ligne seulement » oblige OneDrive à la télécharger, et elle reste ensuite sur le
+# disque : sur une grande photothèque, le disque se remplit. Marquer le fichier « non épinglé » (attribut
+# UNPINNED, comme « Libérer de l'espace » ou « attrib +U ») demande à OneDrive de retirer la copie locale ; le
+# fichier reste en ligne. Ce n'est qu'un changement d'attribut : quelques microsecondes, aucune lecture.
+SUR_WINDOWS = os.name == "nt"
+_ATTR_PINNED = 0x80000                  # « Toujours conserver sur cet appareil » : choix de l'utilisateur, respecté
+_ATTR_UNPINNED = 0x100000
+_ATTR_RECALL_ON_DATA_ACCESS = 0x400000  # déjà « en ligne seulement »
+_ATTR_OFFLINE = 0x1000
+_ATTR_REPARSE_POINT = 0x400             # les fichiers OneDrive sont des « fichiers cloud » (point d'analyse)
+_TAG_CLOUD = 0x9000001A                 # IO_REPARSE_TAG_CLOUD (et ses variantes 0x9000x01A)
+_ATTR_MODIFIABLES = 0x1 | 0x2 | 0x4 | 0x20 | 0x80 | 0x100 | 0x1000 | 0x2000 | _ATTR_PINNED | _ATTR_UNPINNED
+
+
+def racines_onedrive():
+    """Dossiers OneDrive de la session Windows (variables d'environnement posées par OneDrive)."""
+    res = []
+    for v in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial"):
+        r = os.environ.get(v)
+        if r and os.path.isdir(r):
+            res.append(os.path.normcase(os.path.abspath(r)))
+    return res
+
+
+def dans_onedrive(chemin, racines=None):
+    c = os.path.normcase(os.path.abspath(chemin))
+    racines = racines_onedrive() if racines is None else racines
+    if any(c == r or c.startswith(r + os.sep) for r in racines):
+        return True
+    return f"{os.sep}onedrive" in c.lower()   # « OneDrive », « OneDrive - Entreprise »…
+
+
+def _fixer_attributs(chemin, attrs):    # séparé pour pouvoir être remplacé dans les tests
+    return bool(ctypes.windll.kernel32.SetFileAttributesW(chemin, attrs))
+
+
+def liberer_onedrive(chemin):
+    """Rend « en ligne seulement » un fichier OneDrive présent sur le disque. Renvoie sa taille si l'espace va être
+    libéré, 0 sinon (pas Windows, fichier épinglé par l'utilisateur, déjà en ligne seulement, erreur)."""
+    if not chemin:
+        return 0
+    try:
+        stt = os.lstat(chemin)                   # métadonnées seulement : ne télécharge rien
+        attrs = getattr(stt, "st_file_attributes", None)
+        if attrs is None:
+            return 0                              # pas Windows
+        if not attrs & _ATTR_REPARSE_POINT:
+            return 0                              # fichier ordinaire, pas géré par OneDrive
+        tag = getattr(stt, "st_reparse_tag", 0)
+        if tag and (tag & 0xFFFF0FFF) != _TAG_CLOUD:
+            return 0                              # autre type de lien (raccourci de dossier…)
+        if attrs & (_ATTR_PINNED | _ATTR_UNPINNED | _ATTR_RECALL_ON_DATA_ACCESS | _ATTR_OFFLINE):
+            return 0
+        if _fixer_attributs(chemin, (attrs & _ATTR_MODIFIABLES) | _ATTR_UNPINNED):
+            return stt.st_size
+    except Exception:  # noqa: BLE001
+        pass
+    return 0
+
+
 def liste_dossier(dossier):
     """{nom: (taille, date)} des fichiers d'un dossier, en une seule lecture (sous Windows, la taille et la date
     sont fournies avec la liste : pas d'accès disque par fichier, précieux sur un disque externe)."""
@@ -1161,11 +1222,22 @@ def executer(a):
             print(f"Sous-dossier introuvable dans la source : {s}")
             return 1
     print(f"Source : {src_root}\nSortie : {dst_root}")
-    if "onedrive" in src_root.lower() or "onedrive" in dst_root.lower():
-        print("ATTENTION : dossier dans OneDrive. Les photos « disponibles en ligne seulement » sont téléchargées "
-              "au moment de leur lecture, et ce qui est écrit dans OneDrive est envoyé sur Internet : OneDrive doit "
-              "fonctionner pendant tout l'export, avec assez de place sur le disque. Le plus sûr : clic droit sur le "
-              "dossier des photos → « Toujours conserver sur cet appareil », et une destination hors de OneDrive.")
+    rac_od = racines_onedrive()
+    liberer_src = a.liberer_onedrive and SUR_WINDOWS and dans_onedrive(src_root, rac_od)
+    liberer_dst = a.liberer_onedrive and SUR_WINDOWS and dans_onedrive(dst_root, rac_od)
+    octets_liberes = 0
+    if dans_onedrive(src_root, rac_od) or dans_onedrive(dst_root, rac_od):
+        print("OneDrive : les photos « disponibles en ligne seulement » sont téléchargées au moment de leur lecture, "
+              "et ce qui est écrit dans OneDrive est envoyé sur Internet : OneDrive doit fonctionner pendant tout "
+              "l'export.")
+        if liberer_src or liberer_dst:
+            print("  Libération automatique : chaque photo traitée redevient « en ligne seulement » "
+                  f"({'source' if liberer_src else ''}{' et ' if liberer_src and liberer_dst else ''}"
+                  f"{'destination' if liberer_dst else ''}), sauf celles marquées « Toujours conserver sur cet "
+                  "appareil ». Option --sans-liberation-onedrive pour l'éviter.")
+        if liberer_dst:
+            print("  Destination dans OneDrive : chaque fichier écrit occupe le disque jusqu'à son envoi sur "
+                  "Internet. Une destination hors de OneDrive (disque externe) reste préférable.")
     if selection:
         print(f"Sous-dossiers traités ({len(selection)}) : " + ", ".join(a.dossiers))
         print("  (les autres dossiers ne sont pas touchés ; leurs lignes du catalogue sont conservées)")
@@ -1493,6 +1565,14 @@ def executer(a):
                 elif prec:
                     etat[cle] = prec
 
+                # ---- OneDrive : la photo est traitée, sa copie locale peut repartir dans le nuage
+                if not a.simulation:
+                    if liberer_src:
+                        octets_liberes += liberer_onedrive(src) + liberer_onedrive(sauvegarde)
+                    if liberer_dst:
+                        octets_liberes += liberer_onedrive(dst)
+                        if modifiee and a.originaux:
+                            octets_liberes += liberer_onedrive(os.path.join(dir_originaux, nom))
                 if action != "inchange" and not a.simulation:
                     # erreur de LECTURE : même la copie de secours a échoué
                     echec_lecture = statut.startswith("ERREUR") and not statut.endswith("(fichier copié tel quel)")
@@ -1580,6 +1660,9 @@ def executer(a):
           f"refaits : {n_reprises} | seulement personnes/favori/légende : {n_catalogue}")
     for m, n in sorted(motifs_reprise.items(), key=lambda x: -x[1]):
         print(f"  refaits — {m} : {n}")
+    if octets_liberes:
+        print(f"OneDrive : {octets_liberes / 1e9:.2f} Go rendus « en ligne seulement » (OneDrive libère le disque "
+              "progressivement, en arrière-plan).")
     print(f"Fichiers : {n_total} | retouchés : {n_modif} | personnes : {len(par_personne)} | "
           f"favoris : {len(favoris)} | erreurs : {n_erreurs} | durée : {duree:.0f} s")
     if erreurs_types:
@@ -1632,6 +1715,8 @@ def main():
                    help="ne traiter que ces sous-dossiers de la source, séparés par « ; » (ex. \"2021;2022;2023\")")
     p.add_argument("--controle-complet", action="store_true",
                    help="vérifier aussi la somme de contrôle SHA-256 de chaque photo déjà exportée (relit tout)")
+    p.add_argument("--sans-liberation-onedrive", dest="liberer_onedrive", action="store_false",
+                   help="ne pas rendre « en ligne seulement » les photos OneDrive une fois traitées")
     p.add_argument("--console", action="store_true",
                    help="poser les questions dans la fenêtre de commande plutôt qu'avec des fenêtres de choix")
     p.add_argument("--apropos", action="store_true", help="afficher la version et la licence")
