@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-PicasaExport v1.2.0
+PicasaExport v1.2.1
 ===================
 Marque       : CGExcel
 Auteur       : Cyrille Gindre
@@ -39,10 +39,11 @@ import shutil
 import subprocess
 import sys
 import time
+import traceback
 from collections import defaultdict
 from datetime import datetime, timedelta
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 
 PHRASE_BAL = ("En échange, une seule chose vous est demandée, sur l'honneur : faire une bonne "
               "action chaque jour. Aider un voisin, sourire à un inconnu, ramasser un papier… "
@@ -76,6 +77,13 @@ Image.MAX_IMAGE_PIXELS = None            # grands scans : pas d'avertissement «
 
 
 # --------------------------------------------------------------------------- lecture des .ini
+
+class SourceInaccessible(Exception):
+    """Trop d'erreurs de lecture d'affilée : la source n'est plus lisible (disque débranché, OneDrive…)."""
+
+
+ERREURS_SUITE_MAX = 50      # au-delà, on s'arrête proprement au lieu d'accumuler des milliers d'erreurs
+
 
 def lire_texte(chemin):
     with open(chemin, "rb") as f:
@@ -1153,6 +1161,11 @@ def executer(a):
             print(f"Sous-dossier introuvable dans la source : {s}")
             return 1
     print(f"Source : {src_root}\nSortie : {dst_root}")
+    if "onedrive" in src_root.lower() or "onedrive" in dst_root.lower():
+        print("ATTENTION : dossier dans OneDrive. Les photos « disponibles en ligne seulement » sont téléchargées "
+              "au moment de leur lecture, et ce qui est écrit dans OneDrive est envoyé sur Internet : OneDrive doit "
+              "fonctionner pendant tout l'export, avec assez de place sur le disque. Le plus sûr : clic droit sur le "
+              "dossier des photos → « Toujours conserver sur cet appareil », et une destination hors de OneDrive.")
     if selection:
         print(f"Sous-dossiers traités ({len(selection)}) : " + ", ".join(a.dossiers))
         print("  (les autres dossiers ne sont pas touchés ; leurs lignes du catalogue sont conservées)")
@@ -1194,6 +1207,10 @@ def executer(a):
     t0 = time.time()
     derniere_sauvegarde = time.time()
     interrompu = False
+    arret_motif = ""
+    n_err_suite = 0                      # erreurs de lecture consécutives
+    erreurs_types = defaultdict(int)     # message d'erreur → nombre
+    dossiers_sautes = []                 # dossiers dont le .picasa.ini est illisible (non traités)
 
     def sauver_etat():
         """Écrit l'état (fichiers traités + fichiers pas encore revus) ; écriture atomique."""
@@ -1215,7 +1232,18 @@ def executer(a):
                                  position_selection(os.path.join(rel, d), selection) != "hors")
             if position_selection(rel, selection) != "dedans":
                 continue        # dossier seulement traversé pour atteindre un sous-dossier choisi
-            sections, contacts_loc, liens = lire_ini(racine)
+            try:
+                sections, contacts_loc, liens = lire_ini(racine)
+            except OSError as e:
+                # sans ses réglages, le dossier serait exporté sans retouches : on le laisse pour la relance
+                n_erreurs += 1
+                n_err_suite += 1
+                erreurs_types[f".picasa.ini illisible : {e}"] += 1
+                dossiers_sautes.append(rel or ".")
+                print(f"  Dossier non traité (.picasa.ini illisible : {e}) : {rel or src_root}")
+                if n_err_suite >= ERREURS_SUITE_MAX:
+                    raise SourceInaccessible(str(e))
+                continue
             contacts = noms_du_dossier(contacts_loc, liens, glob_id, glob_focus)
             dest_dir = os.path.join(dst_root, rel)
             # une seule lecture de chaque dossier (source et sortie) : sous Windows, la date et la taille
@@ -1373,6 +1401,7 @@ def executer(a):
                 except Exception as e:  # noqa: BLE001
                     n_erreurs += 1
                     statut = f"ERREUR : {e}"
+                    erreurs_types[f"{type(e).__name__} : {e}".replace(src, "…").replace(dst, "…")] += 1
                     if not a.simulation and not os.path.exists(dst):
                         try:     # copie de secours : la photo ne doit pas manquer dans la sortie
                             os.makedirs(dest_dir, exist_ok=True)
@@ -1464,6 +1493,12 @@ def executer(a):
                 elif prec:
                     etat[cle] = prec
 
+                if action != "inchange" and not a.simulation:
+                    # erreur de LECTURE : même la copie de secours a échoué
+                    echec_lecture = statut.startswith("ERREUR") and not statut.endswith("(fichier copié tel quel)")
+                    n_err_suite = n_err_suite + 1 if echec_lecture else 0
+                    if n_err_suite >= ERREURS_SUITE_MAX:
+                        raise SourceInaccessible(statut)
                 if n_total % 200 == 0:
                     print(f"  {n_total} fichiers vus, {n_modif} retouchés, {n_erreurs} erreurs…")
                 if time.time() - derniere_sauvegarde > 600:      # sauvegarde de l'état toutes les 10 minutes
@@ -1474,12 +1509,24 @@ def executer(a):
     except KeyboardInterrupt:
         interrompu = True
         print("\nInterruption demandée (Ctrl+C) : enregistrement de l'état et du catalogue… ne fermez pas la fenêtre.")
+    except SourceInaccessible as e:
+        interrompu = True
+        arret_motif = (f"{ERREURS_SUITE_MAX} erreurs de suite : la source ne semble plus lisible "
+                       f"(disque débranché, OneDrive arrêté ou déconnecté…). Dernière erreur : {e}")
+        print(f"\nARRÊT : {arret_motif}\nEnregistrement de l'état et du catalogue… ne fermez pas la fenêtre.")
+    except Exception as e:  # noqa: BLE001  (imprévu : on enregistre quand même ce qui a été fait)
+        interrompu = True
+        arret_motif = f"erreur imprévue : {type(e).__name__} : {e}"
+        traceback.print_exc()
+        print(f"\nARRÊT : {arret_motif}\nEnregistrement de l'état et du catalogue… ne fermez pas la fenêtre.")
 
     # ---- fichiers connus de l'extraction précédente mais non vus cette fois (interruption, échantillon…)
     #      les sources supprimées depuis disparaissent du catalogue (sauf en cas d'interruption)
     for cle_p, e in etat_prec.items():
         if cle_p not in etat and e.get("row"):
-            if interrompu or a.echantillon or os.path.exists(os.path.join(src_root, *cle_p.split("/"))):
+            dossier_p = cle_p.rsplit("/", 1)[0] if "/" in cle_p else "."
+            if interrompu or a.echantillon or dossier_p.replace("/", os.sep) in dossiers_sautes or \
+                    os.path.exists(os.path.join(src_root, *cle_p.split("/"))):
                 etat[cle_p] = e
                 lignes.append(e["row"])
                 lignes_visages.extend(e.get("visages", []))
@@ -1527,12 +1574,22 @@ def executer(a):
 
     duree = time.time() - t0
     print("\n=== Interrompu (relancer pour reprendre) ===" if interrompu else "\n=== Terminé ===")
+    if arret_motif:
+        print(f"Motif de l'arrêt : {arret_motif}")
     print(f"Nouveaux : {n_nouveaux} | inchangés : {n_inchanges} | modifiés dans Picasa : {n_maj} | "
           f"refaits : {n_reprises} | seulement personnes/favori/légende : {n_catalogue}")
     for m, n in sorted(motifs_reprise.items(), key=lambda x: -x[1]):
         print(f"  refaits — {m} : {n}")
     print(f"Fichiers : {n_total} | retouchés : {n_modif} | personnes : {len(par_personne)} | "
           f"favoris : {len(favoris)} | erreurs : {n_erreurs} | durée : {duree:.0f} s")
+    if erreurs_types:
+        print("Erreurs les plus fréquentes (le détail est dans la colonne Statut du catalogue) :")
+        for m, n in sorted(erreurs_types.items(), key=lambda x: -x[1])[:5]:
+            print(f"  {n} × {m[:200]}")
+        print("Les photos en erreur seront refaites à la prochaine relance.")
+    if dossiers_sautes:
+        print(f"Dossiers non traités car leur .picasa.ini est illisible ({len(dossiers_sautes)}) : "
+              + ", ".join(dossiers_sautes[:10]) + (" …" if len(dossiers_sautes) > 10 else ""))
     if not a.simulation:
         n_ab = sum(1 for l in lignes if len(l) > 14 and str(l[14]).startswith("ENDOMMAGÉE"))
         if n_ab:
