@@ -1,4 +1,4 @@
-# PicasaExport v1.2.0 — CGExcel
+# PicasaExport v1.2.1 — CGExcel
 
 Extrait d'une photothèque **Picasa** (retouches invisibles hors de Picasa) une arborescence ordinaire :
 mêmes dossiers, photos retouchées, originaux en sous-dossier, dates conservées, catalogue des personnes et des favoris.
@@ -61,6 +61,10 @@ Quand on modifie une photo dans Picasa, seul le `.picasa.ini` du dossier change,
 | Nouvelle photo | exportée |
 | Photo supprimée de la photothèque | retirée du catalogue (le fichier exporté n'est pas effacé) |
 | Fichier exporté effacé ou photo en erreur la fois précédente | refait |
+
+**Source devenue illisible :** si 50 photos de suite ne peuvent pas être lues (disque débranché, OneDrive arrêté ou déconnecté…), le programme s'arrête proprement au lieu d'accumuler des milliers d'erreurs ; l'état et le catalogue sont enregistrés, et la relance refait les photos en erreur. Un dossier dont le `.picasa.ini` est illisible n'est pas traité (il serait exporté sans ses retouches) et sera traité à la relance. En fin de traitement, les erreurs les plus fréquentes sont résumées. Même une erreur imprévue du programme n'empêche plus l'enregistrement de ce qui a été fait.
+
+**OneDrive :** si les photos sont dans OneDrive, celles qui ne sont « disponibles qu'en ligne » sont téléchargées au moment de leur lecture : OneDrive doit fonctionner pendant tout l'export et le disque doit avoir assez de place. Le plus sûr : clic droit sur le dossier des photos → « Toujours conserver sur cet appareil » avant de lancer, et une destination hors de OneDrive (sinon tout l'export est envoyé sur Internet).
 
 **Interruption :** `Ctrl+C` dans la fenêtre arrête proprement le programme. L'état et le catalogue sont enregistrés, et la relance reprend où il s'était arrêté. L'état est aussi sauvegardé toutes les 10 minutes, en cas de coupure brutale.
 
