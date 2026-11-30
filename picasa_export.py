@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-PicasaExport v1.3.0
+PicasaExport v1.4.0
 ===================
 Marque       : CGExcel
 Auteur       : Cyrille Gindre
@@ -20,7 +20,8 @@ But : extraire d'une photothèque Picasa (retouches stockées dans les fichiers
         - catalogue CSV : personnes reconnues, favoris, retouches.
 
 Dépendances : Python 3.8+, Pillow, numpy   (pip install pillow numpy)
-Optionnel   : exiftool dans le PATH, pour écrire personnes/favoris DANS les photos.
+Optionnel   : exiftool (dans le PATH ou à côté de ce programme), pour écrire personnes, favoris et
+              légende DANS les photos (description comprise : recherche par nom dans Google Photos).
 """
 
 import argparse
@@ -43,7 +44,7 @@ import traceback
 from collections import defaultdict
 from datetime import datetime, timedelta
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 
 PHRASE_BAL = ("En échange, une seule chose vous est demandée, sur l'honneur : faire une bonne "
               "action chaque jour. Aider un voisin, sourire à un inconnu, ramasser un papier… "
@@ -1187,17 +1188,101 @@ def rendre_vers(src, dst, filtres, rotation, qualite, zones=None):
     return ap, apx, ig
 
 
-def marquer_exiftool(exiftool, chemin, personnes, favori):
-    if not (personnes or favori):
-        return
-    cmd = [exiftool, "-q", "-overwrite_original", "-P", "-charset", "utf8",
-           "-charset", "filename=utf8"]
+EXT_METADONNEES = {".jpg", ".jpeg", ".png", ".tif", ".tiff"}   # formats où exiftool écrit le XMP
+
+
+def trouver_exiftool():
+    """exiftool dans le PATH, ou posé à côté de ce programme (exiftool.exe)."""
+    ici = os.path.dirname(os.path.abspath(__file__))
+    for nom in ("exiftool.exe", "exiftool"):
+        c = os.path.join(ici, nom)
+        if os.path.isfile(c):
+            return c
+    trouve = shutil.which("exiftool")
+    if trouve:
+        return trouve
+    if os.path.isfile(os.path.join(ici, "exiftool(-k).exe")):
+        print("exiftool(-k).exe trouvé à côté du programme : renommez-le en exiftool.exe pour qu'il soit utilisé.")
+    return None
+
+
+def description_photo(personnes, legende):
+    """Texte de la description écrite dans la photo : légende Picasa + noms des personnes.
+    Google Photos reprend la description et la recherche porte dessus : un nom y suffit pour retrouver la photo."""
+    morceaux = [legende.strip()] if legende and legende.strip() else []
+    if personnes:
+        morceaux.append("Personnes : " + ", ".join(personnes))
+    return " — ".join(morceaux).replace("\n", " ").replace("\r", " ")
+
+
+def meta_voulue(personnes, favori, legende):
+    """Empreinte de ce qui doit être écrit dans la photo ("" : rien à écrire)."""
+    if not (personnes or favori or (legende or "").strip()):
+        return ""
+    return hashlib.sha1(json.dumps([personnes, bool(favori), legende or ""], ensure_ascii=False)
+                        .encode("utf-8")).hexdigest()
+
+
+class ExifTool:
+    """Un seul processus exiftool pour toute l'extraction (mode -stay_open) : environ 20 fois plus rapide
+    que de le relancer pour chaque photo, ce qui compte sur des dizaines de milliers de photos."""
+
+    def __init__(self, chemin):
+        self.p = subprocess.Popen(
+            [chemin, "-stay_open", "True", "-@", "-", "-common_args", "-m", "-overwrite_original", "-P",
+             "-charset", "utf8", "-charset", "filename=utf8", "-charset", "iptc=utf8"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            encoding="utf-8", errors="replace", bufsize=1)
+
+    def executer(self, args):
+        """Envoie une commande ; renvoie (réussite, messages)."""
+        for x in args:
+            self.p.stdin.write(str(x).replace("\n", " ").replace("\r", " ") + "\n")
+        self.p.stdin.write("-execute\n")
+        self.p.stdin.flush()
+        sortie = []
+        while True:
+            ligne = self.p.stdout.readline()
+            if not ligne:
+                raise OSError("exiftool s'est arrêté")
+            if ligne.startswith("{ready"):
+                break
+            sortie.append(ligne.strip())
+        texte = " ".join(x for x in sortie if x)
+        # (pas de -q : il supprimerait aussi le signal « {ready} » de fin de commande)
+        return "error" not in texte.lower(), texte
+
+    def fermer(self):
+        try:
+            self.p.stdin.write("-stay_open\nFalse\n")
+            self.p.stdin.flush()
+            self.p.wait(timeout=30)
+        except Exception:  # noqa: BLE001
+            self.p.kill()
+
+
+def marquer_exiftool(et, chemin, personnes, favori, legende, anciens=(), ancien_favori=False):
+    """Écrit dans la photo : personnes (XMP PersonInImage), mots-clés (noms + « Favori »), note 5 étoiles des
+    favoris et description (légende + noms : EXIF, IPTC et XMP). Réécrire ne crée pas de doublons ; les noms
+    retirés dans Picasa (« anciens ») sont retirés des mots-clés. La date du fichier est conservée (-P)."""
+    args = []
+    listes = ("XMP-iptcExt:PersonInImage", "XMP-dc:Subject", "IPTC:Keywords")
+    for p in sorted(set(anciens) | set(personnes)):         # retirer puis ajouter : pas de doublon
+        args += [f"-{t}-={p}" for t in listes]
     for p in personnes:
-        cmd += [f"-XMP-iptcExt:PersonInImage+={p}", f"-XMP-dc:Subject+={p}"]
+        args += [f"-{t}+={p}" for t in listes]
+    args += ["-XMP-dc:Subject-=Favori", "-IPTC:Keywords-=Favori"]
     if favori:
-        cmd += ["-XMP:Rating=5", "-XMP-dc:Subject+=Favori"]
-    cmd.append(chemin)
-    subprocess.run(cmd, check=False, capture_output=True)
+        args += ["-XMP-dc:Subject+=Favori", "-IPTC:Keywords+=Favori", "-XMP:Rating=5"]
+    elif ancien_favori:
+        args.append("-XMP:Rating=")                         # étoile retirée dans Picasa
+    desc = description_photo(personnes, legende)
+    if desc:
+        args += [f"-XMP-dc:Description={desc}", f"-IPTC:Caption-Abstract={desc}",
+                 f"-EXIF:ImageDescription={desc}", "-IPTC:CodedCharacterSet=UTF8"]
+    args.append(chemin)
+    _ok, texte = et.executer(args)
+    return bool(re.search(r"\b1 image files? (updated|unchanged)", texte)) and "error" not in texte.lower(), texte
 
 
 # --------------------------------------------------------------------------- traitement principal
@@ -1214,7 +1299,15 @@ def executer(a):
         return 1
 
     regler_memoire()
-    exiftool = None if a.sans_exiftool else shutil.which("exiftool")
+    exiftool = None if a.sans_exiftool else trouver_exiftool()
+    et = None
+    if exiftool and not a.simulation:
+        try:
+            et = ExifTool(exiftool)
+        except OSError as e:
+            print(f"exiftool n'a pas pu être lancé ({e}) : personnes/favoris seulement dans le catalogue.")
+            exiftool = None
+    n_meta = n_meta_err = 0
     glob_id, glob_focus = contacts_globaux(a.contacts)
     selection = normaliser_selection(getattr(a, "dossiers", None))
     for s in selection:
@@ -1243,7 +1336,7 @@ def executer(a):
         print("  (les autres dossiers ne sont pas touchés ; leurs lignes du catalogue sont conservées)")
     if a.controle_complet:
         print("Contrôle complet : la somme de contrôle de chaque photo exportée est recalculée (plus long).")
-    print(f"exiftool : {'oui' if exiftool else 'non (personnes/favoris seulement dans le catalogue)'}")
+    print(f"exiftool : {exiftool + ' (personnes, favoris et légende écrits dans les photos)' if exiftool else 'non (personnes/favoris seulement dans le catalogue)'}")
     print(f"Noms de contacts globaux lus (contacts.xml) : {len(glob_id)}")
     if a.simulation:
         print("MODE SIMULATION : rien ne sera écrit.")
@@ -1407,13 +1500,24 @@ def executer(a):
                 statut, appliques, approches, ignores = "copiée", [], [], []
                 integrite = r_prec[14] if len(r_prec) > 14 else ""
                 dommage = rec = None
+                # métadonnées écrites dans la photo exportée : ce qui y est (meta_prec) et ce qu'il faut (meta_cible)
+                meta_prec = prec.get("meta") if prec else None
+                meta_cible = meta_voulue(personnes, favori, legende)
+                meta_ecrite = meta_prec if action == "inchange" else None
                 try:
                     if action == "inchange":
                         n_inchanges += 1
-                        if exiftool and est_image and not a.simulation and \
-                                (prec.get("personnes") != personnes or r_prec[2] != ("oui" if favori else "non")):
-                            marquer_exiftool(exiftool, dst, personnes, favori)
+                        if et and ext in EXT_METADONNEES and meta_prec != meta_cible and \
+                                not (meta_prec is None and meta_cible == ""):
+                            # personnes / étoile / légende changées, ou jamais écrites (exiftool absent alors)
+                            ok_m, msg_m = marquer_exiftool(et, dst, personnes, favori, legende,
+                                                           prec.get("personnes") or [], r_prec[2] == "oui")
                             sortie_info = None          # le fichier a changé : nouveau relevé
+                            if ok_m:
+                                meta_ecrite, n_meta = meta_cible, n_meta + 1
+                            else:
+                                n_meta_err += 1
+                                erreurs_types[f"exiftool : {msg_m[:150]}"] += 1
                         if not a.simulation and not sortie_info:
                             sortie_info = releve_sortie(dst)   # (version antérieure : copie vérifiée par sa taille)
                     else:
@@ -1459,8 +1563,15 @@ def executer(a):
                             if a.originaux and modifiee:
                                 os.makedirs(dir_originaux, exist_ok=True)
                                 copier_fichier(sauvegarde or src, os.path.join(dir_originaux, nom))
-                            if exiftool and est_image:
-                                marquer_exiftool(exiftool, dst, personnes, favori)
+                            if et and ext in EXT_METADONNEES and meta_cible:
+                                ok_m, msg_m = marquer_exiftool(et, dst, personnes, favori, legende)
+                                if ok_m:
+                                    meta_ecrite, n_meta = meta_cible, n_meta + 1
+                                else:
+                                    n_meta_err += 1
+                                    erreurs_types[f"exiftool : {msg_m[:150]}"] += 1
+                            elif et:
+                                meta_ecrite = meta_cible
                             sortie_info = releve_sortie(dst)
                         else:
                             if a_rendre:
@@ -1561,7 +1672,7 @@ def executer(a):
                 if statut != "(simulation)":
                     etat[cle] = {"sig": sig, "row": ligne_cat, "faces": visages_bruts,
                                  "visages": lignes_visages[idx_visages:], "personnes": personnes,
-                                 "sortie": sortie_info}
+                                 "sortie": sortie_info, "meta": meta_ecrite}
                 elif prec:
                     etat[cle] = prec
 
@@ -1599,6 +1710,9 @@ def executer(a):
         arret_motif = f"erreur imprévue : {type(e).__name__} : {e}"
         traceback.print_exc()
         print(f"\nARRÊT : {arret_motif}\nEnregistrement de l'état et du catalogue… ne fermez pas la fenêtre.")
+
+    if et:
+        et.fermer()
 
     # ---- fichiers connus de l'extraction précédente mais non vus cette fois (interruption, échantillon…)
     #      les sources supprimées depuis disparaissent du catalogue (sauf en cas d'interruption)
@@ -1660,6 +1774,9 @@ def executer(a):
           f"refaits : {n_reprises} | seulement personnes/favori/légende : {n_catalogue}")
     for m, n in sorted(motifs_reprise.items(), key=lambda x: -x[1]):
         print(f"  refaits — {m} : {n}")
+    if n_meta or n_meta_err:
+        print(f"Photos dont personnes / favori / légende ont été écrits dedans : {n_meta}"
+              + (f" | échecs : {n_meta_err}" if n_meta_err else ""))
     if octets_liberes:
         print(f"OneDrive : {octets_liberes / 1e9:.2f} Go rendus « en ligne seulement » (OneDrive libère le disque "
               "progressivement, en arrière-plan).")
@@ -1700,7 +1817,8 @@ def main():
     p.add_argument("--sous-dossier-originaux", default="_Originaux_Picasa", help="nom du sous-dossier des originaux")
     p.add_argument("--qualite", type=int, default=95, help="qualité JPEG des photos rendues (défaut 95)")
     p.add_argument("--contacts", help="chemin de contacts.xml de Picasa (détecté automatiquement sinon)")
-    p.add_argument("--sans-exiftool", action="store_true", help="ne pas écrire personnes/favoris dans les photos")
+    p.add_argument("--sans-exiftool", action="store_true",
+                   help="ne pas écrire personnes/favoris/légende dans les photos")
     p.add_argument("--ecraser", action="store_true", help="tout refaire, sans tenir compte de la précédente extraction")
     p.add_argument("--echantillon", type=int, default=0, metavar="N",
                    help="ne traiter que les N premières photos retouchées (pour vérifier le rendu)")

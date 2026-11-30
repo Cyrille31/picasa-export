@@ -1,4 +1,4 @@
-# PicasaExport v1.3.0 — CGExcel
+# PicasaExport v1.4.0 — CGExcel
 
 Extrait d'une photothèque **Picasa** (retouches invisibles hors de Picasa) une arborescence ordinaire :
 mêmes dossiers, photos retouchées, originaux en sous-dossier, dates conservées, catalogue des personnes et des favoris.
@@ -57,7 +57,7 @@ Quand on modifie une photo dans Picasa, seul le `.picasa.ini` du dossier change,
 |---|---|
 | Rien (même si le `.picasa.ini` a été réenregistré) | rien |
 | Retouches de la photo (recadrage, filtres, rotation…) ou la photo elle-même | la photo est refaite ; statut complété par « mise à jour le … » |
-| Seulement personnes, étoile ou légende | catalogue mis à jour, la photo n'est pas refaite (exiftool réécrit les noms et l'étoile s'il est installé) |
+| Seulement personnes, étoile ou légende | catalogue mis à jour, la photo n'est pas refaite (exiftool réécrit les noms, l'étoile et la légende dans la photo s'il est installé) |
 | Nouvelle photo | exportée |
 | Photo supprimée de la photothèque | retirée du catalogue (le fichier exporté n'est pas effacé) |
 | Fichier exporté effacé ou photo en erreur la fois précédente | refait |
@@ -98,7 +98,17 @@ CSV prêts pour Excel (séparateur `;`, UTF-8) :
 - `personnes_resume.csv` : une ligne par personne (nombre de photos et liste) ;
 - `favoris.csv` : photos marquées d'une étoile.
 
-Si **exiftool** est installé (dans le PATH), les noms des personnes et les favoris sont aussi écrits dans les photos (XMP : personnes, mots-clés, note 5 étoiles + mot-clé « Favori »), sans changer la date du fichier. Option `--sans-exiftool` pour l'éviter.
+### Noms des personnes dans les photos (exiftool)
+
+Avec **exiftool**, les noms, les favoris et la légende sont aussi écrits **dans les photos exportées** :
+
+- **description** de la photo (EXIF, IPTC et XMP) : légende Picasa + « Personnes : Marie Dupré, Paul Martin ». C'est ce champ que reprend **Google Photos**, et sa recherche porte dessus : chercher « Marie » retrouve la photo. (Google Photos ignore en revanche les champs « personnes » et les mots-clés, et ses propres « Personnes » viennent de sa reconnaissance des visages.) À vérifier avec 2 ou 3 photos avant d'envoyer toute la photothèque ;
+- personnes présentes (XMP `PersonInImage`) et mots-clés (XMP et IPTC) : noms + « Favori », pour l'Explorateur Windows, Lightroom, digiKam… ;
+- note 5 étoiles pour les favoris.
+
+La date du fichier est conservée. Une relance ne réécrit que les photos dont les personnes, l'étoile ou la légende ont changé dans Picasa, sans créer de doublons (un nom retiré dans Picasa est retiré de la photo). **Si exiftool est installé après coup, la relance suivante écrit les noms dans les photos déjà exportées**, sans les refaire. Un seul processus exiftool sert pour toute l'extraction : c'est rapide.
+
+**Installer exiftool (Windows) :** sur exiftool.org, télécharger « Windows Executable » (fichier zip) ; en extraire `exiftool(-k).exe` **et** le dossier `exiftool_files` à côté de `picasa_export.py`, puis renommer `exiftool(-k).exe` en **`exiftool.exe`**. Au lancement, la ligne `exiftool :` doit indiquer son chemin. Option `--sans-exiftool` pour ne rien écrire dans les photos.
 
 ## Limites à connaître
 
