@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-PicasaExport v1.4.0
+PicasaExport v1.5.0
 ===================
 Marque       : CGExcel
 Auteur       : Cyrille Gindre
@@ -44,7 +44,7 @@ import traceback
 from collections import defaultdict
 from datetime import datetime, timedelta
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 
 PHRASE_BAL = ("En échange, une seule chose vous est demandée, sur l'honneur : faire une bonne "
               "action chaque jour. Aider un voisin, sourire à un inconnu, ramasser un papier… "
@@ -84,6 +84,34 @@ class SourceInaccessible(Exception):
 
 
 ERREURS_SUITE_MAX = 50      # au-delà, on s'arrête proprement au lieu d'accumuler des milliers d'erreurs
+# OneDrive n'arrive pas toujours à télécharger une photo à temps (réseau lent, limitation du service) : la
+# lecture échoue (« [Errno 22] Invalid argument ») alors qu'elle réussit quelques secondes plus tard.
+DELAIS_REESSAI = (5, 15, 45, 120)    # attentes successives avant un nouvel essai (≈ 3 min au total)
+REPRISES_AUTO = 6                    # source devenue illisible : reprises automatiques de l'extraction…
+ATTENTE_REPRISE = 600                # … après 10 minutes d'attente
+CODE_SOURCE_ILLISIBLE = 4
+
+
+def lire_entierement(chemin):
+    """Lit tout le fichier : une photo OneDrive « en ligne seulement » est ainsi téléchargée en entier."""
+    with open(chemin, "rb") as f:
+        while f.read(1 << 20):
+            pass
+
+
+def avec_reessais(action, description, delais=DELAIS_REESSAI):
+    """Exécute action() ; en cas d'erreur de lecture, patiente puis réessaie. Renvoie le nombre de nouveaux essais
+    qu'il a fallu ; relance l'erreur si tous ont échoué."""
+    for i in range(len(delais) + 1):
+        try:
+            action()
+            return i
+        except OSError as e:
+            if i == len(delais):
+                raise
+            print(f"  Lecture impossible ({e}) : {description} — nouvel essai dans {delais[i]} s…")
+            time.sleep(delais[i])
+    return 0
 
 
 def lire_texte(chemin):
@@ -1043,8 +1071,15 @@ def trouver_sauvegarde(dossier, nom):
     if rep not in _CACHE_ORIGINAUX:
         try:
             _CACHE_ORIGINAUX[rep] = os.listdir(rep)
-        except OSError:
-            _CACHE_ORIGINAUX[rep] = None
+        except (FileNotFoundError, NotADirectoryError):
+            _CACHE_ORIGINAUX[rep] = None          # pas d'original sauvegardé dans ce dossier
+        except OSError as e:
+            # dossier présent mais illisible (OneDrive…) : surtout ne pas conclure « pas d'original »,
+            # la photo serait exportée comme si elle n'avait jamais été retouchée
+            try:
+                avec_reessais(lambda: _CACHE_ORIGINAUX.__setitem__(rep, os.listdir(rep)), rep, DELAIS_REESSAI[:2])
+            except OSError:
+                raise SourceInaccessible(f"{rep} : {e}")
     contenu = _CACHE_ORIGINAUX[rep]
     if contenu is None:
         return None
@@ -1299,6 +1334,7 @@ def executer(a):
         return 1
 
     regler_memoire()
+    _CACHE_ORIGINAUX.clear()
     exiftool = None if a.sans_exiftool else trouver_exiftool()
     et = None
     if exiftool and not a.simulation:
@@ -1319,6 +1355,8 @@ def executer(a):
     liberer_src = a.liberer_onedrive and SUR_WINDOWS and dans_onedrive(src_root, rac_od)
     liberer_dst = a.liberer_onedrive and SUR_WINDOWS and dans_onedrive(dst_root, rac_od)
     octets_liberes = 0
+    source_onedrive = dans_onedrive(src_root, rac_od)
+    n_reessais_ok = 0            # lectures réussies après un ou plusieurs nouveaux essais
     if dans_onedrive(src_root, rac_od) or dans_onedrive(dst_root, rac_od):
         print("OneDrive : les photos « disponibles en ligne seulement » sont téléchargées au moment de leur lecture, "
               "et ce qui est écrit dans OneDrive est envoyé sur Internet : OneDrive doit fonctionner pendant tout "
@@ -1398,7 +1436,11 @@ def executer(a):
             if position_selection(rel, selection) != "dedans":
                 continue        # dossier seulement traversé pour atteindre un sous-dossier choisi
             try:
-                sections, contacts_loc, liens = lire_ini(racine)
+                ini_lu = {}
+                n_reessais_ok += 1 if avec_reessais(lambda: ini_lu.update(r=lire_ini(racine)),
+                                                    f".picasa.ini de {rel or src_root}",
+                                                    DELAIS_REESSAI if n_err_suite == 0 else DELAIS_REESSAI[:1]) else 0
+                sections, contacts_loc, liens = ini_lu["r"]
             except OSError as e:
                 # sans ses réglages, le dossier serait exporté sans retouches : on le laisse pour la relance
                 n_erreurs += 1
@@ -1495,6 +1537,17 @@ def executer(a):
                     if nom not in originaux_en_sortie:
                         action, motif = "refaire", "original absent de " + a.sous_dossier_originaux
                 sortie_info = rel_sortie if action == "inchange" else None
+
+                # ---- OneDrive : télécharger d'abord la photo (et son original), en réessayant si besoin.
+                # Une fois sur le disque, toutes les lectures suivantes réussissent. Si OneDrive vient déjà
+                # d'échouer, un seul nouvel essai court, pour ne pas attendre des heures pendant une panne.
+                if source_onedrive and action != "inchange" and not a.simulation:
+                    try:
+                        if avec_reessais(lambda: [lire_entierement(c) for c in (src, sauvegarde) if c], chemin_rel,
+                                         DELAIS_REESSAI if n_err_suite == 0 else DELAIS_REESSAI[:1]):
+                            n_reessais_ok += 1
+                    except OSError:
+                        pass        # l'erreur sera constatée et notée normalement ci-dessous
 
                 idx_visages = len(lignes_visages)
                 statut, appliques, approches, ignores = "copiée", [], [], []
@@ -1774,6 +1827,8 @@ def executer(a):
           f"refaits : {n_reprises} | seulement personnes/favori/légende : {n_catalogue}")
     for m, n in sorted(motifs_reprise.items(), key=lambda x: -x[1]):
         print(f"  refaits — {m} : {n}")
+    if n_reessais_ok:
+        print(f"Lectures réussies après un nouvel essai (OneDrive lent) : {n_reessais_ok}")
     if n_meta or n_meta_err:
         print(f"Photos dont personnes / favori / légende ont été écrits dedans : {n_meta}"
               + (f" | échecs : {n_meta_err}" if n_meta_err else ""))
@@ -1796,7 +1851,7 @@ def executer(a):
             print(f"Photos dont le fichier source est abîmé : {n_ab} (liste : photos_endommagees.csv)")
         print(f"Catalogue : {cat}")
     if interrompu:
-        return 3
+        return CODE_SOURCE_ILLISIBLE if arret_motif.startswith(f"{ERREURS_SUITE_MAX} erreurs") else 3
     return 0 if n_erreurs == 0 else 2
 
 
@@ -1858,7 +1913,29 @@ def main():
             a.dossiers = [d for d in rep.split(";") if d.strip()]
     if not a.sortie:
         a.sortie = input("Dossier de destination        : ").strip().strip('"')
-    return executer(a)
+    return executer_avec_reprises(a)
+
+
+def executer_avec_reprises(a):
+    """Si la source devient illisible (OneDrive en panne passagère…), patiente puis reprend toute seule là où elle
+    s'était arrêtée, au lieu d'obliger à relancer à la main."""
+    code = executer(a)
+    for n in range(1, REPRISES_AUTO + 1):
+        if code != CODE_SOURCE_ILLISIBLE:
+            break
+        print(f"\nReprise automatique {n}/{REPRISES_AUTO} dans {ATTENTE_REPRISE // 60} minutes "
+              f"(laissez la fenêtre ouverte ; Ctrl+C pour arrêter)… [{datetime.now():%H:%M}]")
+        try:
+            time.sleep(ATTENTE_REPRISE)
+        except KeyboardInterrupt:
+            print("Arrêté. Relancer plus tard pour reprendre.")
+            return 3
+        print("\n" + "=" * 70 + f"\nReprise de l'extraction [{datetime.now():%H:%M}]\n" + "=" * 70)
+        code = executer(a)
+    if code == CODE_SOURCE_ILLISIBLE:
+        print(f"\nLa source est restée illisible malgré {REPRISES_AUTO} reprises : vérifier OneDrive (icône "
+              "nuage : connecté, « À jour » ?) ou le disque, puis relancer.")
+    return code
 
 
 def choisir_par_fenetres():
