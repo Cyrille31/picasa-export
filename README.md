@@ -1,4 +1,4 @@
-# PicasaExport v1.4.0 — CGExcel
+# PicasaExport v1.5.0 — CGExcel
 
 Extrait d'une photothèque **Picasa** (retouches invisibles hors de Picasa) une arborescence ordinaire :
 mêmes dossiers, photos retouchées, originaux en sous-dossier, dates conservées, catalogue des personnes et des favoris.
@@ -61,6 +61,10 @@ Quand on modifie une photo dans Picasa, seul le `.picasa.ini` du dossier change,
 | Nouvelle photo | exportée |
 | Photo supprimée de la photothèque | retirée du catalogue (le fichier exporté n'est pas effacé) |
 | Fichier exporté effacé ou photo en erreur la fois précédente | refait |
+
+**OneDrive lent :** OneDrive n'arrive pas toujours à télécharger une photo à temps (réseau lent, limitation du service) ; la lecture échoue alors (« [Errno 22] Invalid argument ») alors qu'elle réussirait quelques secondes plus tard. Quand la source est dans OneDrive, chaque photo est donc d'abord téléchargée entièrement, avec de nouveaux essais après 5 s, 15 s, 45 s puis 2 min. Si OneDrive vient déjà d'échouer, un seul nouvel essai court est fait, pour ne pas attendre des heures pendant une vraie panne. La fin du traitement indique combien de lectures ont réussi grâce à un nouvel essai.
+
+**Reprise automatique :** après un arrêt pour source illisible (ci-dessous), le programme patiente 10 minutes puis reprend tout seul là où il s'était arrêté, jusqu'à 6 fois. Il suffit de laisser la fenêtre ouverte (Ctrl+C pour arrêter).
 
 **Source devenue illisible :** si 50 photos de suite ne peuvent pas être lues (disque débranché, OneDrive arrêté ou déconnecté…), le programme s'arrête proprement au lieu d'accumuler des milliers d'erreurs ; l'état et le catalogue sont enregistrés, et la relance refait les photos en erreur. Un dossier dont le `.picasa.ini` est illisible n'est pas traité (il serait exporté sans ses retouches) et sera traité à la relance. En fin de traitement, les erreurs les plus fréquentes sont résumées. Même une erreur imprévue du programme n'empêche plus l'enregistrement de ce qui a été fait.
 
