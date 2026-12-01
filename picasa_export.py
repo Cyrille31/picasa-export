@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-PicasaExport v1.5.0
+PicasaExport v1.6.0
 ===================
 Marque       : CGExcel
 Auteur       : Cyrille Gindre
@@ -44,7 +44,7 @@ import traceback
 from collections import defaultdict
 from datetime import datetime, timedelta
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 
 PHRASE_BAL = ("En échange, une seule chose vous est demandée, sur l'honneur : faire une bonne "
               "action chaque jour. Aider un voisin, sourire à un inconnu, ramasser un papier… "
@@ -987,6 +987,35 @@ def liberer_onedrive(chemin):
     return 0
 
 
+def retelecharger_onedrive(chemin, attente_max=20):
+    """Jette la copie locale d'un fichier OneDrive (« Libérer de l'espace ») puis le télécharge à nouveau. Sert
+    quand la copie locale est pleine de zéros alors que le fichier en ligne est peut-être intact. OneDrive refuse
+    de libérer un fichier qu'il n'a pas fini d'envoyer : rien n'est alors perdu, et la fonction renvoie False."""
+    if not SUR_WINDOWS or not chemin:
+        return False
+    try:
+        attrs = os.lstat(chemin).st_file_attributes
+        if not attrs & _ATTR_REPARSE_POINT:
+            return False                          # pas un fichier OneDrive
+        base = attrs & _ATTR_MODIFIABLES & ~(_ATTR_PINNED | _ATTR_UNPINNED)
+        if not _fixer_attributs(chemin, base | _ATTR_UNPINNED):
+            return False
+        debut = time.time()
+        while True:
+            a2 = os.lstat(chemin).st_file_attributes
+            if a2 & (_ATTR_RECALL_ON_DATA_ACCESS | _ATTR_OFFLINE):
+                break                             # copie locale jetée
+            if time.time() - debut > attente_max:
+                _fixer_attributs(chemin, base | (attrs & _ATTR_PINNED))   # remise en l'état
+                return False
+            time.sleep(0.5)
+        _fixer_attributs(chemin, base | (attrs & _ATTR_PINNED))           # épinglage d'origine
+        avec_reessais(lambda: lire_entierement(chemin), chemin, DELAIS_REESSAI[:2])
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def liste_dossier(dossier):
     """{nom: (taille, date)} des fichiers d'un dossier, en une seule lecture (sous Windows, la taille et la date
     sont fournies avec la liste : pas d'accès disque par fichier, précieux sur un disque externe)."""
@@ -1113,20 +1142,41 @@ def analyser_jpeg(chemin):
         return False, 0.0, "en-tête JPEG illisible"
     debut = i + 2 + struct.unpack(">H", d[i + 2:i + 4])[0]
     autorises = b"\x00\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xff" + (b"\xc4\xda\xdd" if prog else b"")
-    fin = d.rfind(b"\xff\xd9")
-    if fin < debut:
+    # Fin de l'image principale = PREMIER marqueur FF D9 après le début des données (dans les données compressées,
+    # un FF est toujours suivi de 00 : FF D9 ne peut y apparaître que comme fin d'image). Ce qui suit n'est pas
+    # contrôlé : beaucoup d'appareils (Sony, Casio, téléphones…) y ajoutent une seconde image d'aperçu (MPF) ou
+    # des données propres à la marque, qui passaient à tort pour une corruption « vers 95-100 % ».
+    fin = d.find(b"\xff\xd9", debut)
+    if fin < 0:
         return False, 0.0, "fin de fichier absente (EOI manquant)"
-    # un marqueur FF D9 en plein milieu des données = fin prématurée ; on le cherche d'abord
     zone = d[debut:fin]
     bad = [m.start() for m in re.finditer(b"\xff[^" + re.escape(autorises) + b"]", zone)]
     # E1..EF / FE (métadonnées) ne sont jamais légitimes dans les données compressées
-    if len(bad) >= 3 or any(zone[b + 1] == 0xD9 for b in bad):
+    if len(bad) >= 3:
         premier = bad[0]
         return False, premier / max(len(zone), 1), f"données JPEG corrompues vers {100 * premier / max(len(zone), 1):.0f} % du fichier"
     zeros = re.search(b"\x00{4096,}", zone)
     if zeros:
         return False, zeros.start() / max(len(zone), 1), f"zone vide dans les données vers {100 * zeros.start() / max(len(zone), 1):.0f} % du fichier"
     return True, 1.0, ""
+
+
+def debut_nul(chemin, n=65536):
+    """Le fichier commence-t-il par 64 Ko de zéros ? (fichier « vide » : place réservée, contenu jamais écrit)"""
+    with open(chemin, "rb") as f:
+        b = f.read(n)
+    return len(b) > 0 and not b.strip(b"\x00")
+
+
+def zeros_suspects(chemin, ext):
+    """Zéros là où il devrait y avoir l'image : typique d'un téléchargement OneDrive raté (la place est réservée,
+    le contenu n'arrive pas). Pour un JPEG, toute longue suite de zéros est suspecte ; pour les autres formats,
+    seulement un début de fichier nul."""
+    if ext not in (".jpg", ".jpeg"):
+        return debut_nul(chemin)
+    with open(chemin, "rb") as f:
+        d = f.read()
+    return bool(d) and (not d[:65536].strip(b"\x00") or re.search(b"\x00{4096,}", d) is not None)
 
 
 def miniature_exif(chemin):
@@ -1357,6 +1407,9 @@ def executer(a):
     octets_liberes = 0
     source_onedrive = dans_onedrive(src_root, rac_od)
     n_reessais_ok = 0            # lectures réussies après un ou plusieurs nouveaux essais
+    n_retelecharges = 0          # copies locales vides réparées en retéléchargeant depuis OneDrive
+    n_vides_onedrive = 0         # retéléchargées mais toujours vides (vides aussi en ligne ?)
+    n_vides = 0                  # photos sources vides, non exportées
     if dans_onedrive(src_root, rac_od) or dans_onedrive(dst_root, rac_od):
         print("OneDrive : les photos « disponibles en ligne seulement » sont téléchargées au moment de leur lecture, "
               "et ce qui est écrit dans OneDrive est envoyé sur Internet : OneDrive doit fonctionner pendant tout "
@@ -1517,6 +1570,13 @@ def executer(a):
                     action, motif = "maj", ""
                 elif str(r_prec[10]).startswith("ERREUR") or "(erreur" in str(r_prec[8]):
                     action, motif = "refaire", "erreur lors de l'extraction précédente"
+                elif str(r_prec[10]).startswith("NON EXPORTÉE"):
+                    action, motif = "refaire", "source vide lors de l'extraction précédente"
+                elif str(r_prec[14] if len(r_prec) > 14 else "").startswith("ENDOMMAGÉE") \
+                        and prec.get("examen", 0) < 2:
+                    # avant la v1.6 : fausses alertes (aperçu ajouté en fin de fichier par l'appareil) et copies
+                    # locales ratées par OneDrive (zéros) passaient pour des photos abîmées → nouvel examen, une fois
+                    action, motif = "refaire", "photo signalée abîmée : nouvel examen (contrôle corrigé en v1.6)"
                 elif rel_sortie and (vu_sortie is None or list(vu_sortie) != list(rel_sortie[:2])):
                     action, motif = "refaire", "fichier de sortie différent de celui enregistré (taille ou date)"
                 elif not rel_sortie and (modifiee or vu_sortie is None or vu_sortie[0] != st[0]):
@@ -1575,6 +1635,16 @@ def executer(a):
                             sortie_info = releve_sortie(dst)   # (version antérieure : copie vérifiée par sa taille)
                     else:
                         a_rendre = bool(filtres or rotation)
+                        vide = False
+                        if est_image and not a.simulation:
+                            if source_onedrive and zeros_suspects(src, ext):
+                                # copie locale pleine de zéros : OneDrive a raté le téléchargement ? on réessaie
+                                if retelecharger_onedrive(src):
+                                    if zeros_suspects(src, ext):
+                                        n_vides_onedrive += 1
+                                    else:
+                                        n_retelecharges += 1
+                            vide = debut_nul(src)
                         if est_image and ext in (".jpg", ".jpeg") and a.verifier:
                             ok_j, frac_j, detail_j = analyser_jpeg(src)
                             if ok_j:
@@ -1582,7 +1652,15 @@ def executer(a):
                             else:
                                 dommage = (frac_j, detail_j)
                                 integrite = "ENDOMMAGÉE : " + detail_j
-                        if not a.simulation:
+                        if vide:
+                            # rien à exporter : une copie de zéros passerait pour une photo faite
+                            integrite = "ENDOMMAGÉE : fichier vide (que des zéros)"
+                            statut = ("NON EXPORTÉE : fichier source vide (que des zéros) — à récupérer ailleurs "
+                                      "(OneDrive en ligne, sauvegarde, Google Photos…)")
+                            n_vides += 1
+                            if os.path.exists(dst) and debut_nul(dst):
+                                os.remove(dst)        # copie vide d'une extraction précédente
+                        elif not a.simulation:
                             os.makedirs(dest_dir, exist_ok=True)
                             if dommage and a.reconstruire:
                                 try:
@@ -1725,7 +1803,7 @@ def executer(a):
                 if statut != "(simulation)":
                     etat[cle] = {"sig": sig, "row": ligne_cat, "faces": visages_bruts,
                                  "visages": lignes_visages[idx_visages:], "personnes": personnes,
-                                 "sortie": sortie_info, "meta": meta_ecrite}
+                                 "sortie": sortie_info, "meta": meta_ecrite, "examen": 2}
                 elif prec:
                     etat[cle] = prec
 
@@ -1829,6 +1907,14 @@ def executer(a):
         print(f"  refaits — {m} : {n}")
     if n_reessais_ok:
         print(f"Lectures réussies après un nouvel essai (OneDrive lent) : {n_reessais_ok}")
+    if n_retelecharges:
+        print(f"Photos dont la copie sur le PC était vide, réparées en les retéléchargeant depuis OneDrive : "
+              f"{n_retelecharges}")
+    if n_vides:
+        print(f"Photos sources VIDES (que des zéros), non exportées : {n_vides}"
+              + (f", dont {n_vides_onedrive} vides même après un nouveau téléchargement OneDrive" if n_vides_onedrive else "")
+              + " — liste dans photos_endommagees.csv ; à récupérer ailleurs (onedrive.live.com, sauvegarde…). "
+              "Elles seront réessayées à chaque relance.")
     if n_meta or n_meta_err:
         print(f"Photos dont personnes / favori / légende ont été écrits dedans : {n_meta}"
               + (f" | échecs : {n_meta_err}" if n_meta_err else ""))
