@@ -1,4 +1,4 @@
-# PicasaExport v1.5.0 — CGExcel
+# PicasaExport v1.6.0 — CGExcel
 
 Extrait d'une photothèque **Picasa** (retouches invisibles hors de Picasa) une arborescence ordinaire :
 mêmes dossiers, photos retouchées, originaux en sous-dossier, dates conservées, catalogue des personnes et des favoris.
@@ -44,6 +44,10 @@ Les dates (modification, création Windows) et les données EXIF (dont la date d
 Avant de copier un JPEG, le programme contrôle sa structure (lecture du fichier, sans décodage, ~0,05 s par photo) : marqueurs impossibles dans les données compressées, zones vides, fin de fichier absente. Une photo abîmée est signalée dans la colonne « Intégrité du fichier source » du catalogue et listée dans `photos_endommagees.csv`.
 
 Si le fichier contient sa miniature intégrée (cas des photos de téléphone, 512×384), la partie illisible, en bas de l'image, est complétée avec cette miniature agrandie (fondu sur 24 lignes) ; la partie lisible garde sa qualité d'origine. Le fichier abîmé est conservé dans `_Originaux_Picasa`. Attention : la partie reconstruite est floue, ce n'est pas une vraie réparation. Sans miniature, la photo est copiée telle quelle et signalée.
+
+Ce qui suit la fin de l'image principale n'est pas contrôlé : beaucoup d'appareils (Sony, Casio, téléphones…) y ajoutent une seconde image d'aperçu ou des données propres à la marque. (Jusqu'à la v1.5, ces photos saines étaient signalées à tort « données JPEG corrompues vers 95-100 % » ; la relance les réexamine une fois et les refait si besoin.)
+
+**Photos vides :** un fichier qui ne contient que des zéros (la place est réservée mais le contenu n'a jamais été écrit, typique d'un téléchargement OneDrive raté) n'est **pas exporté** : une copie de zéros passerait pour une photo faite. Il est signalé « NON EXPORTÉE : fichier source vide » dans le catalogue et listé dans `photos_endommagees.csv`, et réessayé à chaque relance. Si la source est dans OneDrive, le programme jette d'abord la copie locale et télécharge à nouveau la photo, qui est peut-être intacte en ligne ; il fait de même pour un JPEG contenant une longue suite de zéros. Si la photo est vide aussi en ligne : sur onedrive.live.com, clic droit → « Historique des versions » peut redonner une version antérieure intacte ; sinon, chercher une sauvegarde.
 
 Options : `--sans-verification` (ne pas contrôler les JPEG), `--sans-reconstruction` (signaler sans reconstruire).
 
