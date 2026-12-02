@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-PicasaExport v1.6.0
+PicasaExport v1.7.0
 ===================
 Marque       : CGExcel
 Auteur       : Cyrille Gindre
@@ -44,7 +44,7 @@ import traceback
 from collections import defaultdict
 from datetime import datetime, timedelta
 
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 
 PHRASE_BAL = ("En échange, une seule chose vous est demandée, sur l'honneur : faire une bonne "
               "action chaque jour. Aider un voisin, sourire à un inconnu, ramasser un papier… "
@@ -90,6 +90,7 @@ DELAIS_REESSAI = (5, 15, 45, 120)    # attentes successives avant un nouvel essa
 REPRISES_AUTO = 6                    # source devenue illisible : reprises automatiques de l'extraction…
 ATTENTE_REPRISE = 600                # … après 10 minutes d'attente
 CODE_SOURCE_ILLISIBLE = 4
+DELAI_LIBERATION_SORTIE = 900        # photo exportée dans OneDrive : libérée 15 min après son écriture (envoyée)
 
 
 def lire_entierement(chemin):
@@ -987,6 +988,61 @@ def liberer_onedrive(chemin):
     return 0
 
 
+def relancer_liberation(chemin):
+    """Fichier OneDrive déjà marqué « à libérer » mais resté sur le disque (« Synchronisation en attente ») : cela
+    arrive quand la libération a été demandée avant que le fichier soit envoyé en ligne. On refait ce qui débloque
+    à la main : « Toujours conserver sur cet appareil » puis « Libérer de l'espace ». Renvoie la taille concernée."""
+    try:
+        stt = os.lstat(chemin)
+        attrs = getattr(stt, "st_file_attributes", None)
+        if attrs is None or not attrs & _ATTR_REPARSE_POINT:
+            return 0
+        if not attrs & _ATTR_UNPINNED or attrs & (_ATTR_RECALL_ON_DATA_ACCESS | _ATTR_OFFLINE | _ATTR_PINNED):
+            return 0
+        base = attrs & _ATTR_MODIFIABLES & ~(_ATTR_PINNED | _ATTR_UNPINNED)
+        _fixer_attributs(chemin, base | _ATTR_PINNED)
+        time.sleep(0.05)
+        if _fixer_attributs(chemin, base | _ATTR_UNPINNED):
+            return stt.st_size
+    except Exception:  # noqa: BLE001
+        pass
+    return 0
+
+
+def liberer_dossier(dossier):
+    """Mode --liberer : rend « en ligne seulement » tout ce qui, dans le dossier OneDrive, occupe encore le disque
+    (fichiers cachés compris : .picasa.ini, .picasaoriginals), et débloque les fichiers restés « en attente ».
+    Les fichiers « Toujours conserver sur cet appareil » ne sont pas touchés."""
+    if not SUR_WINDOWS:
+        print("Le mode --liberer ne fonctionne que sous Windows, sur un dossier OneDrive.")
+        return 1
+    dossier = os.path.abspath(dossier)
+    if not os.path.isdir(dossier):
+        print(f"Dossier introuvable : {dossier}")
+        return 1
+    print(f"Libération de l'espace OneDrive : {dossier}")
+    n_vus = n_lib = n_debloques = 0
+    octets = 0
+    t0 = time.time()
+    for racine, _dossiers, fichiers in os.walk(dossier):
+        for nom in fichiers:
+            c = os.path.join(racine, nom)
+            n_vus += 1
+            t = liberer_onedrive(c)
+            if t:
+                n_lib += 1
+            else:
+                t = relancer_liberation(c)
+                n_debloques += 1 if t else 0
+            octets += t
+            if n_vus % 2000 == 0:
+                print(f"  {n_vus} fichiers vus, {octets / 1e9:.1f} Go à libérer…")
+    print(f"Terminé en {time.time() - t0:.0f} s : {n_vus} fichiers vus ; {n_lib} libérés, {n_debloques} débloqués "
+          f"(« en attente »), soit {octets / 1e9:.2f} Go. OneDrive libère le disque en arrière-plan : les icônes "
+          "repassent au nuage en quelques minutes.")
+    return 0
+
+
 def retelecharger_onedrive(chemin, attente_max=20):
     """Jette la copie locale d'un fichier OneDrive (« Libérer de l'espace ») puis le télécharge à nouveau. Sert
     quand la copie locale est pleine de zéros alors que le fichier en ligne est peut-être intact. OneDrive refuse
@@ -1407,6 +1463,7 @@ def executer(a):
     octets_liberes = 0
     source_onedrive = dans_onedrive(src_root, rac_od)
     n_reessais_ok = 0            # lectures réussies après un ou plusieurs nouveaux essais
+    a_liberer_plus_tard = deque()   # photos exportées dans OneDrive : libérées après leur envoi en ligne
     n_retelecharges = 0          # copies locales vides réparées en retéléchargeant depuis OneDrive
     n_vides_onedrive = 0         # retéléchargées mais toujours vides (vides aussi en ligne ?)
     n_vides = 0                  # photos sources vides, non exportées
@@ -1812,9 +1869,14 @@ def executer(a):
                     if liberer_src:
                         octets_liberes += liberer_onedrive(src) + liberer_onedrive(sauvegarde)
                     if liberer_dst:
-                        octets_liberes += liberer_onedrive(dst)
+                        # pas tout de suite : OneDrive doit d'abord avoir envoyé la photo en ligne, sinon la
+                        # demande de libération reste bloquée (« Synchronisation en attente »)
+                        maintenant_s = time.time()
+                        a_liberer_plus_tard.append((maintenant_s, dst))
                         if modifiee and a.originaux:
-                            octets_liberes += liberer_onedrive(os.path.join(dir_originaux, nom))
+                            a_liberer_plus_tard.append((maintenant_s, os.path.join(dir_originaux, nom)))
+                        while a_liberer_plus_tard and maintenant_s - a_liberer_plus_tard[0][0] > DELAI_LIBERATION_SORTIE:
+                            octets_liberes += liberer_onedrive(a_liberer_plus_tard.popleft()[1])
                 if action != "inchange" and not a.simulation:
                     # erreur de LECTURE : même la copie de secours a échoué
                     echec_lecture = statut.startswith("ERREUR") and not statut.endswith("(fichier copié tel quel)")
@@ -1907,6 +1969,10 @@ def executer(a):
         print(f"  refaits — {m} : {n}")
     if n_reessais_ok:
         print(f"Lectures réussies après un nouvel essai (OneDrive lent) : {n_reessais_ok}")
+    if a_liberer_plus_tard:
+        print(f"{len(a_liberer_plus_tard)} photos exportées en dernier restent sur le disque le temps que OneDrive les "
+              "envoie. Pour libérer la place ensuite (dans une heure par exemple) :\n"
+              f'  py picasa_export.py --liberer "{dst_root}"')
     if n_retelecharges:
         print(f"Photos dont la copie sur le PC était vide, réparées en les retéléchargeant depuis OneDrive : "
               f"{n_retelecharges}")
@@ -1974,6 +2040,9 @@ def main():
                    help="ne traiter que ces sous-dossiers de la source, séparés par « ; » (ex. \"2021;2022;2023\")")
     p.add_argument("--controle-complet", action="store_true",
                    help="vérifier aussi la somme de contrôle SHA-256 de chaque photo déjà exportée (relit tout)")
+    p.add_argument("--liberer", metavar="DOSSIER",
+                   help="seulement libérer l'espace disque d'un dossier OneDrive (tout le rendre « en ligne seulement », "
+                        "et débloquer les fichiers restés « en attente »), sans rien exporter")
     p.add_argument("--sans-liberation-onedrive", dest="liberer_onedrive", action="store_false",
                    help="ne pas rendre « en ligne seulement » les photos OneDrive une fois traitées")
     p.add_argument("--console", action="store_true",
@@ -1981,6 +2050,8 @@ def main():
     p.add_argument("--apropos", action="store_true", help="afficher la version et la licence")
     a = p.parse_args()
 
+    if a.liberer:
+        return liberer_dossier(a.liberer)
     if a.apropos:
         print(APROPOS)
         return 0
