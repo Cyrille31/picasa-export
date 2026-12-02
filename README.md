@@ -1,4 +1,4 @@
-# PicasaExport v1.7.1 — CGExcel
+# PicasaExport v1.8.0 — CGExcel
 
 Extrait d'une photothèque **Picasa** (retouches invisibles hors de Picasa) une arborescence ordinaire :
 mêmes dossiers, photos retouchées, originaux en sous-dossier, dates conservées, catalogue des personnes et des favoris.
@@ -76,7 +76,7 @@ Quand on modifie une photo dans Picasa, seul le `.picasa.ini` du dossier change,
 
 **Libérer l'espace d'un dossier OneDrive, sans rien exporter :** `py picasa_export.py --liberer "C:\…\OneDrive\Documents\photo new"` rend « en ligne seulement » tout ce qui occupe encore le disque dans ce dossier, fichiers cachés compris (`.picasa.ini`, `.picasaoriginals`), et débloque les fichiers restés « Synchronisation en attente » (comme « Toujours conserver sur cet appareil » puis « Libérer de l'espace » à la main). Les fichiers « Toujours conserver sur cet appareil » ne sont pas touchés. Remplace les commandes `attrib`. Un bilan final indique l'état des fichiers trouvés (déjà en ligne, sur le disque, en attente, pas encore envoyés…).
 
-NB : Windows « déguise » les fichiers OneDrive en fichiers ordinaires pour les programmes ; jusqu'à la v1.7.0, le programme ne les reconnaissait donc pas et aucune libération (automatique ou `--liberer`) n'avait d'effet. Corrigé en v1.7.1. Les fichiers marqués « Toujours conserver sur cet appareil » ne sont pas touchés. Ce n'est qu'un changement d'attribut (aucune lecture, coût négligeable) ; OneDrive libère l'espace en arrière-plan, et la fin du traitement indique le volume concerné. Option `--sans-liberation-onedrive` pour l'éviter. OneDrive doit fonctionner pendant tout l'export. Une destination hors de OneDrive (disque externe) reste préférable : dans OneDrive, chaque fichier écrit occupe le disque jusqu'à son envoi sur Internet. À éviter avec une destination dans OneDrive : `--controle-complet`, qui relit (donc retélécharge) toutes les photos exportées.
+NB : Windows « déguise » les fichiers OneDrive en fichiers ordinaires pour les programmes (leur marque, un point d'analyse, reste invisible pour Python). Jusqu'à la v1.7.1, le programme exigeait cette marque : aucune libération (automatique ou `--liberer`) ni aucun retéléchargement n'avait donc d'effet. Depuis la v1.8, tout fichier situé dans un dossier OneDrive est traité d'après ses seuls états (épinglé, à libérer, en ligne seulement). Les fichiers marqués « Toujours conserver sur cet appareil » ne sont pas touchés. Ce n'est qu'un changement d'attribut (aucune lecture, coût négligeable) ; OneDrive libère l'espace en arrière-plan, et la fin du traitement indique le volume concerné. Option `--sans-liberation-onedrive` pour l'éviter. OneDrive doit fonctionner pendant tout l'export. Une destination hors de OneDrive (disque externe) reste préférable : dans OneDrive, chaque fichier écrit occupe le disque jusqu'à son envoi sur Internet. À éviter avec une destination dans OneDrive : `--controle-complet`, qui relit (donc retélécharge) toutes les photos exportées.
 
 **Interruption :** `Ctrl+C` dans la fenêtre arrête proprement le programme. L'état et le catalogue sont enregistrés, et la relance reprend où il s'était arrêté. L'état est aussi sauvegardé toutes les 10 minutes, en cas de coupure brutale.
 
@@ -96,6 +96,16 @@ Une photo n'est considérée comme faite que si **le fichier exporté est réell
 
 La ligne du catalogue est alors mise à jour, avec le motif dans le statut (« refaite : … »), et la fin du traitement affiche le nombre de photos refaites par motif.
 Colonnes utiles : **« Dernière extraction »** = date à laquelle la photo a été produite ; **« Dernière vérification dans la sortie »** = date de la dernière relance qui l'a contrôlée (une date ancienne signale une ligne d'un dossier non sélectionné depuis).
+
+## Avant de supprimer la source : vérification
+
+```
+py picasa_export.py "C:\…\photo" "C:\…\photo new" --avant-suppression
+```
+
+Contrôle que **chaque** fichier de la source a sa copie complète dans la sortie, sans rien télécharger ni modifier (seules les tailles et dates des fichiers sont lues, et les petits `.picasa.ini`), en s'appuyant sur le relevé fait à l'écriture de chaque photo. Sont **bloquants** : fichier jamais exporté (absent du catalogue, dossier non sélectionné…), export en erreur, source vide (« NON EXPORTÉE » : récupérer d'abord une version intacte via l'historique des versions OneDrive, qui disparaît avec la source), copie absente, vide ou différente de celle écrite par l'export, photo ou retouches modifiées dans Picasa depuis l'export, original absent de `_Originaux_Picasa`. Sont **à regarder** : les photos dont la source est abîmée (la copie l'est aussi). Le programme signale aussi les photos dont les personnes ne sont écrites que dans le catalogue (exiftool absent) : les noms sont lus dans les `.picasa.ini` de la source, il faut donc les écrire avant de la supprimer.
+
+Verdict final : « NE PAS SUPPRIMER LA SOURCE » ou « Chaque fichier de la source a sa copie complète » ; détail dans `_Catalogue_Picasa\verification_avant_suppression.csv`. Dans la plupart des cas, il suffit de relancer l'export (il refait ce qui manque) puis de revérifier. Conseil : garder une copie de la source sur un disque externe avant de la supprimer de OneDrive, puis vider la corbeille OneDrive.
 
 ## Mémoire
 
@@ -147,6 +157,6 @@ La date du fichier est conservée. Une relance ne réécrit que les photos dont 
 
 ## Options
 
-`--sans-originaux`, `--sous-dossier-originaux NOM`, `--rejouer` (rejoue aussi les yeux rouges/retouches déjà cuits : déconseillé), `--qualite 95`, `--ecraser`, `--echantillon N`, `--simulation`, `--contacts CHEMIN`, `--sans-exiftool`, `--sans-verification`, `--sans-reconstruction`, `--dossiers "A;B"` (seulement ces sous-dossiers de la source), `--controle-complet` (vérifie la somme de contrôle de chaque photo déjà exportée), `--console` (questions dans la fenêtre plutôt que fenêtres de choix), `--sans-liberation-onedrive` (laisser sur le disque les photos OneDrive traitées), `--liberer DOSSIER` (seulement libérer l'espace d'un dossier OneDrive), `--apropos`.
+`--sans-originaux`, `--sous-dossier-originaux NOM`, `--rejouer` (rejoue aussi les yeux rouges/retouches déjà cuits : déconseillé), `--qualite 95`, `--ecraser`, `--echantillon N`, `--simulation`, `--contacts CHEMIN`, `--sans-exiftool`, `--sans-verification`, `--sans-reconstruction`, `--dossiers "A;B"` (seulement ces sous-dossiers de la source), `--controle-complet` (vérifie la somme de contrôle de chaque photo déjà exportée), `--console` (questions dans la fenêtre plutôt que fenêtres de choix), `--sans-liberation-onedrive` (laisser sur le disque les photos OneDrive traitées), `--liberer DOSSIER` (seulement libérer l'espace d'un dossier OneDrive), `--avant-suppression` (seulement vérifier que la source peut être supprimée), `--apropos`.
 
 Sans `--ecraser`, seul ce qui a changé est refait (voir « Relance incrémentale »).
