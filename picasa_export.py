@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-PicasaExport v1.7.1
+PicasaExport v1.8.0
 ===================
 Marque       : CGExcel
 Auteur       : Cyrille Gindre
@@ -44,7 +44,7 @@ import traceback
 from collections import defaultdict
 from datetime import datetime, timedelta
 
-VERSION = "1.7.1"
+VERSION = "1.8.0"
 
 PHRASE_BAL = ("En échange, une seule chose vous est demandée, sur l'honneur : faire une bonne "
               "action chaque jour. Aider un voisin, sourire à un inconnu, ramasser un papier… "
@@ -960,6 +960,12 @@ def dans_onedrive(chemin, racines=None):
     return f"{os.sep}onedrive" in c.lower()   # « OneDrive », « OneDrive - Entreprise »…
 
 
+def _fichier_cloud_possible(stt, attrs):
+    """Faux seulement si le fichier porte VISIBLEMENT une autre marque que celle de OneDrive (lien, raccourci…)."""
+    tag = getattr(stt, "st_reparse_tag", 0) or 0
+    return not (attrs & _ATTR_REPARSE_POINT and tag and (tag & 0xFFFF0FFF) != _TAG_CLOUD)
+
+
 def _fixer_attributs(chemin, attrs):    # séparé pour pouvoir être remplacé dans les tests
     return bool(ctypes.windll.kernel32.SetFileAttributesW(chemin, attrs))
 
@@ -1014,10 +1020,9 @@ def liberer_onedrive(chemin):
         attrs = getattr(stt, "st_file_attributes", None)
         if attrs is None:
             return 0                              # pas Windows
-        if not attrs & _ATTR_REPARSE_POINT:
-            return 0                              # fichier ordinaire, pas géré par OneDrive
-        tag = getattr(stt, "st_reparse_tag", 0)
-        if tag and (tag & 0xFFFF0FFF) != _TAG_CLOUD:
+        # NB : on ne peut pas exiger la marque des fichiers OneDrive (point d'analyse) : sur le PC réel elle reste
+        # invisible pour Python. Le fichier est dans un dossier OneDrive (vérifié par l'appelant) : cela suffit.
+        if not _fichier_cloud_possible(stt, attrs):
             return 0                              # autre type de lien (raccourci de dossier…)
         if attrs & (_ATTR_PINNED | _ATTR_UNPINNED | _ATTR_RECALL_ON_DATA_ACCESS | _ATTR_OFFLINE):
             return 0
@@ -1036,7 +1041,7 @@ def relancer_liberation(chemin):
     try:
         stt = os.lstat(chemin)
         attrs = getattr(stt, "st_file_attributes", None)
-        if attrs is None or not attrs & _ATTR_REPARSE_POINT:
+        if attrs is None or not _fichier_cloud_possible(stt, attrs):
             return 0
         if not attrs & _ATTR_UNPINNED or attrs & (_ATTR_RECALL_ON_DATA_ACCESS | _ATTR_OFFLINE | _ATTR_PINNED):
             return 0
@@ -1060,6 +1065,9 @@ def liberer_dossier(dossier):
     dossier = os.path.abspath(dossier)
     if not os.path.isdir(dossier):
         print(f"Dossier introuvable : {dossier}")
+        return 1
+    if not dans_onedrive(dossier):
+        print(f"{dossier} n'est pas dans un dossier OneDrive : rien à libérer.")
         return 1
     print(f"Libération de l'espace OneDrive : {dossier}")
     n_vus = n_lib = n_debloques = 0
@@ -1097,8 +1105,6 @@ def etat_onedrive(chemin):
         return "illisible"
     if a & (_ATTR_RECALL_ON_DATA_ACCESS | _ATTR_OFFLINE):
         return "déjà en ligne seulement"
-    if not a & _ATTR_REPARSE_POINT:
-        return "pas (encore) un fichier OneDrive (pas encore envoyé, ou hors OneDrive)"
     if a & _ATTR_PINNED:
         return "« Toujours conserver sur cet appareil »"
     if a & _ATTR_UNPINNED:
@@ -1114,8 +1120,9 @@ def retelecharger_onedrive(chemin, attente_max=20):
     if not SUR_WINDOWS or not chemin:
         return False
     try:
-        attrs = os.lstat(chemin).st_file_attributes
-        if not attrs & _ATTR_REPARSE_POINT:
+        stt = os.lstat(chemin)
+        attrs = stt.st_file_attributes
+        if not _fichier_cloud_possible(stt, attrs):
             return False                          # pas un fichier OneDrive
         base = attrs & _ATTR_MODIFIABLES & ~(_ATTR_PINNED | _ATTR_UNPINNED)
         if not _fixer_attributs(chemin, base | _ATTR_UNPINNED):
@@ -2071,6 +2078,137 @@ def executer(a):
     return 0 if n_erreurs == 0 else 2
 
 
+def verifier_avant_suppression(source, sortie, sous_dossier_originaux="_Originaux_Picasa"):
+    """Mode --avant-suppression : contrôle que CHAQUE fichier de la source a sa copie complète dans la sortie, pour
+    savoir si l'on peut supprimer la source. Rien n'est téléchargé ni modifié : seules les tailles et dates des
+    fichiers sont lues (et les petits .picasa.ini), puis comparées au relevé fait à l'écriture de chaque photo."""
+    src_root, dst_root = os.path.abspath(source), os.path.abspath(sortie)
+    for d in (src_root, dst_root):
+        if not os.path.isdir(d):
+            print(f"Dossier introuvable : {d}")
+            return 1
+    cat = os.path.join(dst_root, "_Catalogue_Picasa")
+    try:
+        with open(os.path.join(cat, "etat_export.json"), encoding="utf-8") as f:
+            etat = json.load(f).get("fichiers", {})
+    except (OSError, ValueError):
+        print(f"Catalogue introuvable ou illisible dans {cat} : impossible de vérifier. Lancer d'abord l'export.")
+        return 1
+    print(f"Vérification avant suppression\n  source : {src_root}\n  copie  : {dst_root}\n"
+          "  (rien n'est téléchargé ni modifié)")
+    _CACHE_ORIGINAUX.clear()
+    BLOQUANT, A_VOIR = "BLOQUANT", "à regarder"
+    problemes = []                  # [chemin, gravité, problème, que faire]
+    n_vus = n_ok = n_sans_noms = 0
+    t0 = time.time()
+
+    def signaler(chemin, gravite, probleme, remede):
+        problemes.append([chemin, gravite, probleme, remede])
+
+    for racine, dossiers, _f in os.walk(src_root):
+        dossiers[:] = sorted(d for d in dossiers if d.lower() not in DOSSIERS_IGNORES)
+        rel = os.path.relpath(racine, src_root)
+        rel = "" if rel == "." else rel
+        try:
+            lu = {}
+            avec_reessais(lambda: lu.update(r=lire_ini(racine)), f".picasa.ini de {rel or src_root}",
+                          DELAIS_REESSAI[:2])
+            sections = lu["r"][0]
+        except OSError as e:
+            signaler(rel or ".", BLOQUANT, f".picasa.ini illisible ({e})", "réessayer plus tard")
+            sections = {}
+        entrees = liste_dossier(racine)
+        en_sortie = liste_dossier(os.path.join(dst_root, rel))
+        originaux = None
+        for nom in sorted(entrees):
+            st = entrees[nom]
+            if nom.lower() in FICHIERS_IGNORES:
+                continue
+            n_vus += 1
+            cle = (os.path.join(rel, nom) if rel else nom).replace(os.sep, "/")
+            e = etat.get(cle) or {}
+            row = list(e.get("row") or []) + [""] * 18
+            relance = "relancer l'export (il refait ce qui manque)"
+            if st is None:
+                signaler(cle, BLOQUANT, "fichier source illisible", "réessayer plus tard")
+                continue
+            if not e:
+                signaler(cle, BLOQUANT, "absente du catalogue : jamais exportée (dossier non sélectionné ?)", relance)
+                continue
+            statut, integrite = str(row[10]), str(row[14])
+            if statut.startswith("NON EXPORTÉE"):
+                signaler(cle, BLOQUANT, "source vide (que des zéros) : rien n'a pu être exporté",
+                         "récupérer une version intacte (onedrive.live.com → Historique des versions) AVANT de "
+                         "supprimer la source")
+                continue
+            if statut.startswith("ERREUR"):
+                signaler(cle, BLOQUANT, f"erreur lors de l'export : {statut[:120]}", relance)
+                continue
+            if nom not in en_sortie:
+                signaler(cle, BLOQUANT, "copie absente de la sortie", relance)
+                continue
+            vu = en_sortie[nom]
+            rel_s = e.get("sortie")
+            if vu is None or (vu[0] == 0 and st[0] > 0):
+                signaler(cle, BLOQUANT, "copie vide ou illisible", relance)
+                continue
+            if rel_s and list(vu) != list(rel_s[:2]):
+                signaler(cle, BLOQUANT, "copie différente de celle écrite par l'export (taille ou date)", relance)
+                continue
+            if not rel_s and row[4] != "oui" and vu[0] != st[0]:
+                signaler(cle, BLOQUANT, "copie de taille différente de l'original", relance)
+                continue
+            sec = sections.get(nom.lower(), {})
+            ext = os.path.splitext(nom)[1].lower()
+            sauvegarde = trouver_sauvegarde(racine, nom) if ext in EXT_IMAGES else None
+            if e.get("sig") != signature_rendu(st, sec, sauvegarde):
+                signaler(cle, BLOQUANT, "photo ou retouches modifiées dans Picasa depuis l'export", relance)
+                continue
+            if row[4] == "oui":
+                if originaux is None:
+                    originaux = liste_dossier(os.path.join(dst_root, rel, sous_dossier_originaux))
+                if nom not in originaux:
+                    signaler(cle, BLOQUANT, f"original absent de {sous_dossier_originaux}", relance)
+                    continue
+            if integrite.startswith("ENDOMMAGÉE"):
+                signaler(cle, A_VOIR, f"fichier source abîmé ({integrite[13:][:100]}) : copie identique à la "
+                                      "source abîmée", "une version intacte existe peut-être dans l'historique "
+                                                       "des versions OneDrive ou une sauvegarde")
+            if row[3] and e.get("meta") is None:
+                n_sans_noms += 1
+            n_ok += 1
+            if n_vus % 2000 == 0:
+                print(f"  {n_vus} fichiers vérifiés…")
+
+    n_bloq = sum(1 for p in problemes if p[1] == BLOQUANT)
+    n_voir = len(problemes) - n_bloq
+    rapport = os.path.join(cat, "verification_avant_suppression.csv")
+    ecrire_csv(rapport, ["Chemin", "Gravité", "Problème", "Que faire"],
+               sorted(problemes, key=lambda p: (p[1] != BLOQUANT, p[0].lower())))
+    print(f"\n{n_vus} fichiers de la source vérifiés en {time.time() - t0:.0f} s : {n_ok} ont leur copie complète, "
+          f"{n_bloq} problème(s) bloquant(s), {n_voir} photo(s) à regarder.")
+    par_type = defaultdict(int)
+    for p in problemes:
+        par_type[(p[1], p[2].split(" (")[0].split(" : ")[0])] += 1
+    for (g, t), n in sorted(par_type.items(), key=lambda x: (x[0][0] != BLOQUANT, -x[1])):
+        print(f"  {g} — {t} : {n}")
+    if n_sans_noms:
+        print(f"  Remarque : {n_sans_noms} photos ont des personnes nommées qui ne sont écrites que dans le catalogue "
+              "(exiftool absent lors de l'export). Pour les écrire dans les photos, installer exiftool et relancer "
+              "l'export AVANT de supprimer la source : les noms sont lus dans ses .picasa.ini.")
+    print(f"Détail : {rapport}")
+    if n_bloq:
+        print("\n>>> NE PAS SUPPRIMER LA SOURCE : des photos n'ont pas (ou pas entièrement) leur copie. "
+              "Voir le détail ci-dessus.")
+        return 2
+    print("\n>>> Chaque fichier de la source a sa copie complète dans la sortie."
+          + (" Regarder d'abord les photos « à regarder » (sources abîmées)." if n_voir else "")
+          + (" Écrire d'abord les noms dans les photos (remarque ci-dessus)." if n_sans_noms else "")
+          + "\nConseil : garder une copie de la source sur un disque externe avant de la supprimer de OneDrive, puis "
+            "vider la corbeille OneDrive pour récupérer la place.")
+    return 0
+
+
 def ecrire_csv(chemin, entetes, lignes):
     with open(chemin, "w", encoding="utf-8-sig", newline="") as f:
         w = csv.writer(f, delimiter=";")
@@ -2104,6 +2242,9 @@ def main():
                    help="ne traiter que ces sous-dossiers de la source, séparés par « ; » (ex. \"2021;2022;2023\")")
     p.add_argument("--controle-complet", action="store_true",
                    help="vérifier aussi la somme de contrôle SHA-256 de chaque photo déjà exportée (relit tout)")
+    p.add_argument("--avant-suppression", action="store_true",
+                   help="seulement vérifier que chaque fichier de la source a sa copie complète dans la sortie "
+                        "(pour savoir si l'on peut supprimer la source), sans rien exporter ni télécharger")
     p.add_argument("--liberer", metavar="DOSSIER",
                    help="seulement libérer l'espace disque d'un dossier OneDrive (tout le rendre « en ligne seulement », "
                         "et débloquer les fichiers restés « en attente »), sans rien exporter")
@@ -2116,6 +2257,13 @@ def main():
 
     if a.liberer:
         return liberer_dossier(a.liberer)
+    if a.avant_suppression:
+        print(APROPOS + "\n")
+        if not a.source:
+            a.source = input("Dossier source à supprimer (ex. photo)  : ").strip().strip('"')
+        if not a.sortie:
+            a.sortie = input("Dossier de l'export (ex. photo new)     : ").strip().strip('"')
+        return verifier_avant_suppression(a.source, a.sortie, a.sous_dossier_originaux)
     if a.apropos:
         print(APROPOS)
         return 0
