@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-PicasaExport v1.8.0
+PicasaExport v1.8.1
 ===================
 Marque       : CGExcel
 Auteur       : Cyrille Gindre
@@ -44,7 +44,7 @@ import traceback
 from collections import defaultdict
 from datetime import datetime, timedelta
 
-VERSION = "1.8.0"
+VERSION = "1.8.1"
 
 PHRASE_BAL = ("En échange, une seule chose vous est demandée, sur l'honneur : faire une bonne "
               "action chaque jour. Aider un voisin, sourire à un inconnu, ramasser un papier… "
@@ -90,6 +90,7 @@ DELAIS_REESSAI = (5, 15, 45, 120)    # attentes successives avant un nouvel essa
 REPRISES_AUTO = 6                    # source devenue illisible : reprises automatiques de l'extraction…
 ATTENTE_REPRISE = 600                # … après 10 minutes d'attente
 CODE_SOURCE_ILLISIBLE = 4
+ATTENTE_DEBLOCAGE = 90               # --liberer : entre « Toujours conserver » et « Libérer de l'espace »
 DELAI_LIBERATION_SORTIE = 900        # photo exportée dans OneDrive : libérée 15 min après son écriture (envoyée)
 
 
@@ -1033,32 +1034,12 @@ def liberer_onedrive(chemin):
     return 0
 
 
-@_avec_fichiers_onedrive_visibles
-def relancer_liberation(chemin):
-    """Fichier OneDrive déjà marqué « à libérer » mais resté sur le disque (« Synchronisation en attente ») : cela
-    arrive quand la libération a été demandée avant que le fichier soit envoyé en ligne. On refait ce qui débloque
-    à la main : « Toujours conserver sur cet appareil » puis « Libérer de l'espace ». Renvoie la taille concernée."""
-    try:
-        stt = os.lstat(chemin)
-        attrs = getattr(stt, "st_file_attributes", None)
-        if attrs is None or not _fichier_cloud_possible(stt, attrs):
-            return 0
-        if not attrs & _ATTR_UNPINNED or attrs & (_ATTR_RECALL_ON_DATA_ACCESS | _ATTR_OFFLINE | _ATTR_PINNED):
-            return 0
-        base = attrs & _ATTR_MODIFIABLES & ~(_ATTR_PINNED | _ATTR_UNPINNED)
-        _fixer_attributs(chemin, base | _ATTR_PINNED)
-        time.sleep(0.05)
-        if _fixer_attributs(chemin, base | _ATTR_UNPINNED):
-            return stt.st_size
-    except Exception:  # noqa: BLE001
-        pass
-    return 0
-
-
-def liberer_dossier(dossier):
+def liberer_dossier(dossier, attente=ATTENTE_DEBLOCAGE, y_compris_conserves=False):
     """Mode --liberer : rend « en ligne seulement » tout ce qui, dans le dossier OneDrive, occupe encore le disque
     (fichiers cachés compris : .picasa.ini, .picasaoriginals), et débloque les fichiers restés « en attente ».
-    Les fichiers « Toujours conserver sur cet appareil » ne sont pas touchés."""
+    Débloquer se fait comme à la main, en deux temps : « Toujours conserver sur cet appareil », ATTENDRE que OneDrive
+    l'ait pris en compte, puis « Libérer de l'espace » (enchaînés sans attente, OneDrive ne réagit pas).
+    Les fichiers « Toujours conserver sur cet appareil » ne sont pas touchés, sauf avec y_compris_conserves."""
     if not SUR_WINDOWS:
         print("Le mode --liberer ne fonctionne que sous Windows, sur un dossier OneDrive.")
         return 1
@@ -1070,29 +1051,66 @@ def liberer_dossier(dossier):
         print(f"{dossier} n'est pas dans un dossier OneDrive : rien à libérer.")
         return 1
     print(f"Libération de l'espace OneDrive : {dossier}")
-    n_vus = n_lib = n_debloques = 0
+    n_vus = n_lib = 0
     etats = defaultdict(int)        # bilan : ce qui a été trouvé, pour comprendre si rien n'est libéré
+    bloques, conserves = [], []     # (chemin, taille)
     octets = 0
     t0 = time.time()
     for racine, _dossiers, fichiers in os.walk(dossier):
         for nom in fichiers:
             c = os.path.join(racine, nom)
             n_vus += 1
-            etats[etat_onedrive(c)] += 1
-            t = liberer_onedrive(c)
-            if t:
-                n_lib += 1
+            e = etat_onedrive(c)
+            etats[e] += 1
+            if e == "sur le disque, libération en attente":
+                bloques.append((c, taille_fichier(c)))
+            elif e == "« Toujours conserver sur cet appareil »":
+                conserves.append((c, taille_fichier(c)))
             else:
-                t = relancer_liberation(c)
-                n_debloques += 1 if t else 0
-            octets += t
+                t = liberer_onedrive(c)
+                n_lib += 1 if t else 0
+                octets += t
             if n_vus % 2000 == 0:
-                print(f"  {n_vus} fichiers vus, {octets / 1e9:.1f} Go à libérer…")
-    print(f"Terminé en {time.time() - t0:.0f} s : {n_vus} fichiers vus ; {n_lib} libérés, {n_debloques} débloqués "
-          f"(« en attente »), soit {octets / 1e9:.2f} Go. OneDrive libère le disque en arrière-plan : les icônes "
-          "repassent au nuage en quelques minutes.")
-    print("Bilan avant traitement : " + " | ".join(f"{k} : {v}" for k, v in sorted(etats.items(), key=lambda x: -x[1])))
+                print(f"  {n_vus} fichiers vus…")
+    print("Bilan : " + " | ".join(f"{k} : {v}" for k, v in sorted(etats.items(), key=lambda x: -x[1])))
+    a_epingler = bloques + (conserves if y_compris_conserves else [])
+    if a_epingler:
+        print(f"Déblocage de {len(a_epingler)} fichiers, en deux temps (comme à la main) :")
+        print("  1) « Toujours conserver sur cet appareil »…")
+        for c, _t in bloques:
+            changer_epinglage(c, True)
+        print(f"  2) attente de {attente} s pour que OneDrive le prenne en compte "
+              f"(laisser la fenêtre ouverte)… [{datetime.now():%H:%M}]")
+        time.sleep(attente)
+        print("  3) « Libérer de l'espace »…")
+        for c, t in a_epingler:
+            if changer_epinglage(c, False):
+                octets += t
+    if conserves and not y_compris_conserves:
+        print(f"{len(conserves)} fichiers marqués « Toujours conserver sur cet appareil » n'ont pas été touchés "
+              "(option --y-compris-conserves pour les libérer aussi).")
+    print(f"Terminé en {time.time() - t0:.0f} s : {n_vus} fichiers vus ; {n_lib} libérés directement, "
+          f"{len(a_epingler)} débloqués, soit {octets / 1e9:.2f} Go. OneDrive libère le disque en arrière-plan : "
+          "les icônes doivent repasser au nuage dans les minutes qui suivent. Sinon, relancer cette commande.")
     return 0
+
+
+def taille_fichier(chemin):
+    try:
+        return os.lstat(chemin).st_size
+    except OSError:
+        return 0
+
+
+@_avec_fichiers_onedrive_visibles
+def changer_epinglage(chemin, epingler):
+    """« Toujours conserver sur cet appareil » (epingler=True) ou « Libérer de l'espace » (False)."""
+    try:
+        attrs = os.lstat(chemin).st_file_attributes
+        base = attrs & _ATTR_MODIFIABLES & ~(_ATTR_PINNED | _ATTR_UNPINNED)
+        return _fixer_attributs(chemin, base | (_ATTR_PINNED if epingler else _ATTR_UNPINNED))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 @_avec_fichiers_onedrive_visibles
@@ -2248,6 +2266,8 @@ def main():
     p.add_argument("--liberer", metavar="DOSSIER",
                    help="seulement libérer l'espace disque d'un dossier OneDrive (tout le rendre « en ligne seulement », "
                         "et débloquer les fichiers restés « en attente »), sans rien exporter")
+    p.add_argument("--y-compris-conserves", action="store_true",
+                   help="avec --liberer : libérer aussi les fichiers marqués « Toujours conserver sur cet appareil »")
     p.add_argument("--sans-liberation-onedrive", dest="liberer_onedrive", action="store_false",
                    help="ne pas rendre « en ligne seulement » les photos OneDrive une fois traitées")
     p.add_argument("--console", action="store_true",
@@ -2256,7 +2276,7 @@ def main():
     a = p.parse_args()
 
     if a.liberer:
-        return liberer_dossier(a.liberer)
+        return liberer_dossier(a.liberer, y_compris_conserves=a.y_compris_conserves)
     if a.avant_suppression:
         print(APROPOS + "\n")
         if not a.source:
