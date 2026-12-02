@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-PicasaExport v1.7.0
+PicasaExport v1.7.1
 ===================
 Marque       : CGExcel
 Auteur       : Cyrille Gindre
@@ -44,7 +44,7 @@ import traceback
 from collections import defaultdict
 from datetime import datetime, timedelta
 
-VERSION = "1.7.0"
+VERSION = "1.7.1"
 
 PHRASE_BAL = ("En échange, une seule chose vous est demandée, sur l'honneur : faire une bonne "
               "action chaque jour. Aider un voisin, sourire à un inconnu, ramasser un papier… "
@@ -964,6 +964,46 @@ def _fixer_attributs(chemin, attrs):    # séparé pour pouvoir être remplacé 
     return bool(ctypes.windll.kernel32.SetFileAttributesW(chemin, attrs))
 
 
+class VoirFichiersOneDrive:
+    """Par défaut, Windows « déguise » les fichiers OneDrive en fichiers ordinaires pour les programmes : le point
+    d'analyse (reparse point) qui les distingue est caché. Sans ce bloc, aucun fichier n'est reconnu comme fichier
+    OneDrive et rien n'est libéré. Seul le fil d'exécution courant est concerné, le temps du bloc : la lecture et la
+    copie des photos se font, elles, dans le mode habituel."""
+    _fonction = None
+
+    def __enter__(self):
+        self.prec = None
+        if SUR_WINDOWS:
+            try:
+                f = VoirFichiersOneDrive._fonction
+                if f is None:
+                    f = ctypes.windll.ntdll.RtlSetThreadPlaceholderCompatibilityMode
+                    f.restype, f.argtypes = ctypes.c_byte, [ctypes.c_byte]
+                    VoirFichiersOneDrive._fonction = f
+                prec = f(2)                     # PHCM_EXPOSE_PLACEHOLDERS
+                self.prec = prec if prec >= 0 else None
+            except Exception:  # noqa: BLE001  (Windows trop ancien : rien à faire)
+                self.prec = None
+        return self
+
+    def __exit__(self, *_exc):
+        if self.prec is not None:
+            try:
+                VoirFichiersOneDrive._fonction(self.prec)
+            except Exception:  # noqa: BLE001
+                pass
+        return False
+
+
+def _avec_fichiers_onedrive_visibles(fonction):
+    def enveloppe(*args, **kwargs):
+        with VoirFichiersOneDrive():
+            return fonction(*args, **kwargs)
+    enveloppe.__name__, enveloppe.__doc__ = fonction.__name__, fonction.__doc__
+    return enveloppe
+
+
+@_avec_fichiers_onedrive_visibles
 def liberer_onedrive(chemin):
     """Rend « en ligne seulement » un fichier OneDrive présent sur le disque. Renvoie sa taille si l'espace va être
     libéré, 0 sinon (pas Windows, fichier épinglé par l'utilisateur, déjà en ligne seulement, erreur)."""
@@ -988,6 +1028,7 @@ def liberer_onedrive(chemin):
     return 0
 
 
+@_avec_fichiers_onedrive_visibles
 def relancer_liberation(chemin):
     """Fichier OneDrive déjà marqué « à libérer » mais resté sur le disque (« Synchronisation en attente ») : cela
     arrive quand la libération a été demandée avant que le fichier soit envoyé en ligne. On refait ce qui débloque
@@ -1022,12 +1063,14 @@ def liberer_dossier(dossier):
         return 1
     print(f"Libération de l'espace OneDrive : {dossier}")
     n_vus = n_lib = n_debloques = 0
+    etats = defaultdict(int)        # bilan : ce qui a été trouvé, pour comprendre si rien n'est libéré
     octets = 0
     t0 = time.time()
     for racine, _dossiers, fichiers in os.walk(dossier):
         for nom in fichiers:
             c = os.path.join(racine, nom)
             n_vus += 1
+            etats[etat_onedrive(c)] += 1
             t = liberer_onedrive(c)
             if t:
                 n_lib += 1
@@ -1040,9 +1083,30 @@ def liberer_dossier(dossier):
     print(f"Terminé en {time.time() - t0:.0f} s : {n_vus} fichiers vus ; {n_lib} libérés, {n_debloques} débloqués "
           f"(« en attente »), soit {octets / 1e9:.2f} Go. OneDrive libère le disque en arrière-plan : les icônes "
           "repassent au nuage en quelques minutes.")
+    print("Bilan avant traitement : " + " | ".join(f"{k} : {v}" for k, v in sorted(etats.items(), key=lambda x: -x[1])))
     return 0
 
 
+@_avec_fichiers_onedrive_visibles
+def etat_onedrive(chemin):
+    """État OneDrive d'un fichier, en clair (pour le bilan de --liberer)."""
+    try:
+        stt = os.lstat(chemin)
+        a = getattr(stt, "st_file_attributes", 0) or 0
+    except OSError:
+        return "illisible"
+    if a & (_ATTR_RECALL_ON_DATA_ACCESS | _ATTR_OFFLINE):
+        return "déjà en ligne seulement"
+    if not a & _ATTR_REPARSE_POINT:
+        return "pas (encore) un fichier OneDrive (pas encore envoyé, ou hors OneDrive)"
+    if a & _ATTR_PINNED:
+        return "« Toujours conserver sur cet appareil »"
+    if a & _ATTR_UNPINNED:
+        return "sur le disque, libération en attente"
+    return "sur le disque"
+
+
+@_avec_fichiers_onedrive_visibles
 def retelecharger_onedrive(chemin, attente_max=20):
     """Jette la copie locale d'un fichier OneDrive (« Libérer de l'espace ») puis le télécharge à nouveau. Sert
     quand la copie locale est pleine de zéros alors que le fichier en ligne est peut-être intact. OneDrive refuse
